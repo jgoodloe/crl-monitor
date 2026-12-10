@@ -1,5 +1,9 @@
 # Authentication
 
+> **Setting it up?** See the copy-paste
+> [auth setup checklist](AUTH_SETUP_CHECKLIST.md) for the exact authentik fields,
+> `.env` block, and the Cloudflare / Nginx Proxy Manager checks.
+
 CRL Monitor can require sign-in, via **OIDC single sign-on** (e.g. authentik) and
 a **local username/password fallback**. It has no roles or per-object ownership:
 **any authenticated user gets full access**. Access can optionally be narrowed to
