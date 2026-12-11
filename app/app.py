@@ -1166,8 +1166,6 @@ def run_crl_check(cert_pem, issuer_pem, crl_uri, enabled_tests=None,
             crl_issuer=crl_issuer, revoked_count=revoked_count,
         )
 
-    start = time.monotonic()
-
     # 1. Load the certificate and issuer.
     try:
         cert = _load_cert(cert_pem, "Certificate")
@@ -1199,7 +1197,9 @@ def run_crl_check(cert_pem, issuer_pem, crl_uri, enabled_tests=None,
     #    address that bypassed validation.
     reached_any = False
     chosen = None  # (url, status, content, too_large)
+    chosen_ms = 0  # download time of the chosen CRL only (feeds response_time)
     for url in candidates:
+        dl_start = time.monotonic()
         try:
             status, content, too_large = _download_crl(url, timeout, max_bytes)
         except UnsafeURLError as e:
@@ -1210,9 +1210,11 @@ def run_crl_check(cert_pem, issuer_pem, crl_uri, enabled_tests=None,
             # refused vs. timeout vs. DNS) is an SSRF reconnaissance oracle.
             log.warning("[CRL] CRL request failed for %r: %s", url, e)
             continue
+        dl_ms = int((time.monotonic() - dl_start) * 1000)
         reached_any = True
         if status == 200:
             chosen = (url, status, content, too_large)
+            chosen_ms = dl_ms
             break
 
     if not reached_any:
@@ -1226,7 +1228,10 @@ def run_crl_check(cert_pem, issuer_pem, crl_uri, enabled_tests=None,
     record("http_200", True, "CRL distribution point returned HTTP 200.")
 
     url, status, content, too_large = chosen
-    elapsed_ms = int((time.monotonic() - start) * 1000)
+    # The response-time test measures the CRL download alone — not cert/CRL
+    # parsing or earlier dead-CDP attempts — so a slow or dead first CDP can't
+    # make a fast download fail the threshold.
+    elapsed_ms = chosen_ms
 
     # 4. Parse the CRL (DER, then PEM).
     if too_large:
@@ -1955,6 +1960,11 @@ if TRUSTED_PROXY_HOPS > 0:
 # --------------------------------------------------------------------------- #
 _rl_lock = threading.Lock()
 _rl_buckets = {}  # (ip, name) -> [tokens, last_refill_monotonic]
+# Once the dict grows past this many entries, drop buckets that have sat idle
+# long enough to have fully refilled, so it can't grow without bound (one entry
+# per unique client IP per bucket would otherwise leak for the process' life).
+_RL_PRUNE_THRESHOLD = 1024
+_RL_IDLE_SECONDS = 120
 
 
 def _rate_ok(name, capacity):
@@ -1965,6 +1975,13 @@ def _rate_ok(name, capacity):
     now = time.monotonic()
     rate = capacity / 60.0
     with _rl_lock:
+        if len(_rl_buckets) > _RL_PRUNE_THRESHOLD:
+            # A bucket untouched for _RL_IDLE_SECONDS has fully refilled to
+            # capacity, so forgetting it is indistinguishable from keeping it.
+            stale = [k for k, (_, last) in _rl_buckets.items()
+                     if now - last > _RL_IDLE_SECONDS]
+            for k in stale:
+                del _rl_buckets[k]
         tokens, last = _rl_buckets.get((ip, name), (capacity, now))
         tokens = min(capacity, tokens + (now - last) * rate)
         if tokens < 1:
@@ -2430,6 +2447,31 @@ def _int_or_none(value):
         return None
 
 
+def _positive_int(value, default):
+    """Parse a positive integer (minutes/count), clamped >= 1, falling back to
+    `default` on blank or non-numeric input. Callers also validate up front;
+    this guarantees a sane stored value and never raises (no 500s)."""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        try:
+            n = int(default)
+        except (TypeError, ValueError):
+            n = 1
+    return max(1, n)
+
+
+def _clamp_limit(value, default, cap):
+    """Parse a ?limit= query parameter: blank/non-numeric -> `default`, then
+    clamp to [1, cap]. The lower bound matters: SQLite treats a negative LIMIT
+    as 'unlimited', so an unclamped ?limit=-1 would defeat the row cap."""
+    try:
+        n = int(value) if value not in (None, "") else default
+    except (TypeError, ValueError):
+        n = default
+    return max(1, min(n, cap))
+
+
 def _schedule_mode_or_none(value):
     """Normalize an incoming schedule_mode; blank/None/unknown -> None (inherit)."""
     if value is None or value == "":
@@ -2462,6 +2504,12 @@ def _validate_payload(data, partial=False):
             errors.append(f"{field} must be a PEM certificate.")
         elif len(value.encode("utf-8")) > MAX_PEM_BYTES:
             errors.append(f"{field} exceeds the maximum size of {MAX_PEM_BYTES} bytes.")
+    if "frequency_min" in data and data.get("frequency_min") not in (None, ""):
+        try:
+            if int(data["frequency_min"]) < 1:
+                errors.append("frequency_min must be an integer >= 1.")
+        except (TypeError, ValueError):
+            errors.append("frequency_min must be an integer.")
     return errors
 
 
@@ -2489,7 +2537,7 @@ def create_monitor():
             data["cert_pem"].strip(),
             data["issuer_pem"].strip(),
             (data.get("crl_uri") or "").strip(),
-            int(data.get("frequency_min", 60)),
+            _positive_int(data.get("frequency_min", 60), 60),
             1 if data.get("enabled", True) else 0,
             (data.get("uptime_kuma_url") or "").strip(),
             _tests_to_db(data.get("tests")),
@@ -2528,7 +2576,8 @@ def update_monitor(rid):
         "cert_pem": (data.get("cert_pem") or row["cert_pem"]).strip(),
         "issuer_pem": (data.get("issuer_pem") or row["issuer_pem"]).strip(),
         "crl_uri": (data.get("crl_uri", row["crl_uri"]) or "").strip(),
-        "frequency_min": int(data.get("frequency_min", row["frequency_min"])),
+        "frequency_min": _positive_int(data.get("frequency_min", row["frequency_min"]),
+                                       row["frequency_min"]),
         "enabled": 1 if data.get("enabled", bool(row["enabled"])) else 0,
         # The detail view returns the real push URL, so the form field is
         # authoritative: save exactly what it holds (empty clears it). Only an
@@ -2641,7 +2690,7 @@ def check_now(rid):
 @app.route("/api/monitors/<int:rid>/history", methods=["GET"])
 def monitor_history(rid):
     db = get_db()
-    limit = min(int(request.args.get("limit", 50)), HISTORY_LIMIT)
+    limit = _clamp_limit(request.args.get("limit"), 50, HISTORY_LIMIT)
     rows = db.execute(
         "SELECT id, status, message, timestamp, comment FROM history "
         "WHERE monitor_id=? ORDER BY timestamp DESC LIMIT ?",
@@ -2655,7 +2704,7 @@ def monitor_crl_data(rid):
     """Captured CRL-metadata snapshots over time (newest first), retained per
     the crl_data_retention_days setting."""
     db = get_db()
-    limit = min(int(request.args.get("limit", 200)), 1000)
+    limit = _clamp_limit(request.args.get("limit"), 200, 1000)
     rows = db.execute(
         "SELECT captured_at, status, this_update, next_update, crl_number, "
         "crl_issuer, revoked_count, response_ms FROM crl_snapshots "
