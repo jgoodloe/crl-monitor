@@ -24,6 +24,18 @@ with a `v` prefix (e.g. `v1.2.0`).
   per monitor and the row is re-read inside the lock, preventing duplicate
   history rows (double-counted outages), double Uptime Kuma pushes, and lost
   `consecutive_failures` updates when a manual check overlaps a scheduled one.
+- **Invalid integer request parameters are handled cleanly** (#22). A
+  non-numeric `frequency_min` now returns HTTP 400 instead of 500, and the
+  `?limit=` on the history / CRL-data endpoints is clamped to a positive value
+  so `?limit=-1` can no longer bypass the row cap (SQLite treats a negative
+  `LIMIT` as unlimited).
+- **The response-time test measures only the CRL download** (#23). Timing now
+  covers the successful download alone, not certificate/CRL parsing or earlier
+  dead-distribution-point attempts, so a slow or dead first CDP can't make a
+  fast download fail the configured threshold.
+- **Rate-limit buckets are now bounded** (#24). The per-client-IP token-bucket
+  map is pruned of fully-refilled idle entries once it grows large, so it can
+  no longer grow without bound over a long-running container's lifetime.
 
 ### Security
 - **A forged or unsigned CRL can no longer force a false "Revoked"** (#28). A
