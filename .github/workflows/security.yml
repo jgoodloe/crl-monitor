@@ -39,12 +39,13 @@ jobs:
         with:
           python-version: "3.12"
 
-      # pip-audit has the richest PyPI advisory database. Informational only
-      # (never fails the build); the Trivy step below is the gate.
-      - name: pip-audit (informational)
+      # pip-audit has the richest PyPI advisory database. BLOCKING: fail on any
+      # pinned dependency with a known advisory. If one has no fix yet and must
+      # be temporarily accepted, add: --ignore-vuln <ID>.
+      - name: pip-audit (known-vulnerable dependencies)
         run: |
           python -m pip install --upgrade pip pip-audit
-          pip-audit -r requirements.txt -r requirements-dev.txt --desc on || true
+          pip-audit -r requirements.txt -r requirements-dev.txt --desc on
 
       # THE GATE: fail only on fixable HIGH/CRITICAL in Python deps / lockfiles.
       - name: Trivy gate — fixable HIGH/CRITICAL
@@ -113,3 +114,34 @@ jobs:
               --title "🚨 Security scan: fixable HIGH/CRITICAL vulnerability detected" \
               --label security-alert --body-file alert-body.md
           fi
+
+  # Static application security testing of our OWN code (the scan above covers
+  # dependencies/image; this covers the Python we write). Part of this reusable
+  # gate, so it blocks PRs and releases alike.
+  #   - Bandit is BLOCKING at medium+ severity/confidence. Known-benign hits are
+  #     annotated at the call site with `# nosec <ID>` + a one-line reason;
+  #     accept a new one the same way, never by loosening the threshold here.
+  #   - Semgrep is ADVISORY (continue-on-error): findings print in this log but
+  #     never block. Promote it by deleting that line once it's confirmed clean.
+  sast:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install SAST tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install bandit semgrep
+      - name: Bandit (blocking — fails on medium+ severity/confidence findings)
+        run: bandit -r app/ --severity-level medium --confidence-level medium
+      - name: Semgrep (advisory — prints findings in this log; never blocks)
+        continue-on-error: true
+        run: |
+          semgrep scan \
+            --config p/python --config p/flask --config p/secrets app/
