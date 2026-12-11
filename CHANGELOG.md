@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with a `v` prefix (e.g. `v1.2.0`).
 
+## [Unreleased]
+
+### Added
+- **Authentication.** Optional OIDC single sign-on (Authlib) against a standard
+  issuer such as authentik, plus a local username/password fallback hashed with
+  argon2id. Users are identified by the stable OIDC `sub` claim (never email), and
+  the app issues its own signed, `HttpOnly`, `SameSite=Lax` session cookie (the
+  browser never holds the IdP's tokens). There are no roles — any authenticated
+  user has full access — with an optional `CRL_OIDC_ALLOWED_GROUPS` IdP-group
+  allowlist. A break-glass local admin is provisioned from the environment.
+  Everything is configured via `CRL_*` environment variables; see `docs/AUTH.md`.
+
+### Security
+- **Fail-closed startup.** With no authentication configured, the app now refuses
+  to start unless `CRL_ALLOW_OPEN_MODE=true` is explicitly set — so it is never
+  silently unauthenticated on a network.
+
+### Changed
+- Dependency and base-image maintenance since v1.1.3 (including the container base
+  image moving to `python:3.15-slim`) — see the
+  [commit history](https://github.com/jgoodloe/crl-monitor/compare/v1.1.3...HEAD).
+
 ## [v1.1.3] - 2026-11-11
 
 - Dependency updates and maintenance since v1.1.2 — see the
