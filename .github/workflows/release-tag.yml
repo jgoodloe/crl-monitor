@@ -3,6 +3,14 @@
 # pipeline (docker-publish.yml, triggered on v* tags) ships the image and the
 # GitHub Release.
 #
+# Manual re-tag (Run workflow / workflow_dispatch): if a release build failed for
+# a reason since fixed on main (e.g. a CVE-gate false positive), run this
+# workflow from the Actions tab against the branch holding the fix (default
+# main). It (re-)points the tag for the version currently in app/app.py at that
+# branch's HEAD, force-moving the tag if it already exists, so the build pipeline
+# re-runs and publishes the image + GitHub Release. The version is read from
+# app/app.py (never typed) so it always matches docker-publish's version guard.
+#
 # Why a PAT: refs created with the built-in GITHUB_TOKEN deliberately do not
 # trigger other workflows, so a tag pushed with it would never build. Add a repo
 # secret RELEASE_TOKEN — a fine-grained PAT for ONLY this repository with
@@ -13,31 +21,68 @@ name: release-tag
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   tag:
-    if: startsWith(github.event.head_commit.message, 'Prepare release v')
+    # Automatic path: only on a release-prep commit. Manual path: always.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.event.head_commit.message, 'Prepare release v')
     runs-on: ubuntu-latest
     env:
       RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+      EVENT_NAME: ${{ github.event_name }}
       HEAD_MSG: ${{ github.event.head_commit.message }}
       HEAD_SHA: ${{ github.sha }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - name: Check out the revision being tagged
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Push the release tag
         run: |
           set -euo pipefail
-          ver=$(printf '%s' "$HEAD_MSG" | head -1 | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1)
-          if [ -z "$ver" ]; then
-            echo "::error::Could not parse a version from the commit subject"; exit 1
-          fi
+
           if [ -z "$RELEASE_TOKEN" ]; then
             echo "::error::RELEASE_TOKEN secret is not set. Create a fine-grained PAT (this repo only, Contents: Read and write) and add it as a repo secret named RELEASE_TOKEN, then re-run this workflow."
             exit 1
           fi
-          GH_TOKEN="$RELEASE_TOKEN" gh api "repos/$GH_REPO/git/refs" \
-            -f ref="refs/tags/$ver" -f sha="$HEAD_SHA"
-          echo "Pushed tag $ver at $HEAD_SHA — the build pipeline takes it from here."
+
+          # Determine the version to tag, and whether an existing tag may be moved.
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            # Manual re-cut: read the single source of truth (app/app.py) so the
+            # tag always matches docker-publish's version guard, and allow moving
+            # a tag that already exists (the whole point of a re-cut).
+            v=$(grep -oE '__version__[[:space:]]*=[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+"' app/app.py | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+            ver="v${v}"
+            allow_overwrite=1
+          else
+            # Automatic: parse the version from the "Prepare release vX.Y.Z" subject.
+            ver=$(printf '%s' "$HEAD_MSG" | head -1 | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+            allow_overwrite=0
+          fi
+          if [ -z "${ver:-}" ] || [ "$ver" = "v" ]; then
+            echo "::error::Could not determine a version to tag"; exit 1
+          fi
+
+          # Create the tag, or force-move it on a manual re-cut.
+          if GH_TOKEN="$RELEASE_TOKEN" gh api "repos/$GH_REPO/git/refs/tags/$ver" >/dev/null 2>&1; then
+            if [ "$allow_overwrite" = "1" ]; then
+              echo "Tag $ver already exists — force-moving it to $HEAD_SHA"
+              GH_TOKEN="$RELEASE_TOKEN" gh api --method PATCH "repos/$GH_REPO/git/refs/tags/$ver" \
+                -f sha="$HEAD_SHA" -F force=true
+            else
+              echo "::error::Tag $ver already exists. Use the Run workflow button (workflow_dispatch) to re-cut it."
+              exit 1
+            fi
+          else
+            GH_TOKEN="$RELEASE_TOKEN" gh api --method POST "repos/$GH_REPO/git/refs" \
+              -f ref="refs/tags/$ver" -f sha="$HEAD_SHA"
+          fi
+          echo "Tag $ver now at $HEAD_SHA — the build pipeline takes it from here."
