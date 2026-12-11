@@ -12,19 +12,26 @@
 #
 # Triggers (this is the answer to "what triggers the build"):
 #   * push to main        -> rebuild + republish the rolling :latest image.
-#     Dependabot security/auto-merge PRs land on main, so a patched dependency
-#     flows straight through this gated rebuild and the vulnerable image is
-#     replaced automatically.
 #   * push of a vX.Y.Z tag -> publish that version plus :latest, AND publish a
 #     GitHub Release whose notes come from that version's CHANGELOG section
 #     (after a guard confirms app/app.py __version__ matches the tag). The tag
 #     is created by release-tag.yml, which is driven by release-cut.yml.
+#   * nightly schedule     -> rebuild + re-scan + republish :latest even when
+#     nothing was pushed. This is the safety net: a merge performed with the
+#     built-in GITHUB_TOKEN (e.g. Dependabot auto-merge) does NOT trigger push
+#     workflows, so without this a base-image/dependency bump could sit on main
+#     un-rebuilt and un-scanned. The nightly run re-gates :latest within a day.
+#   * workflow_dispatch    -> run it on demand (e.g. right after such a merge, or
+#     to force a fresh image CVE scan against the latest Trivy database).
 name: Build and publish Docker image
 
 on:
   push:
     branches: [main]
     tags: ["v*"]
+  schedule:
+    - cron: "37 8 * * *"   # daily 08:37 UTC (outside the busy early-US hours)
+  workflow_dispatch:
 
 permissions:
   contents: read
