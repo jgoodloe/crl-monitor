@@ -132,7 +132,7 @@
 </head>
 <body>
 <header>
-  <h1><span class="dot"></span> CRL Monitor</h1>
+  <h1><span class="dot"></span> CRL Monitor{% if app_version %} <span class="muted small" id="appVersion" title="Running version" style="font-weight:400">v{{ app_version }}</span>{% endif %}</h1>
   <div class="toolbar">
     <span class="msg muted" id="globalMsg"></span>
     <span class="muted small" id="whoami"></span>

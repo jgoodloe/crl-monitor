@@ -2296,7 +2296,7 @@ def index():
     # The single-page shell carries the JS that talks to the API, so never let
     # a browser serve a stale copy against a newer backend (e.g. a cached page
     # that predates the X-Requested-With requirement).
-    resp = app.make_response(render_template("index.html"))
+    resp = app.make_response(render_template("index.html", app_version=__version__))
     resp.headers["Cache-Control"] = "no-store, max-age=0"
     return resp
 
@@ -2306,10 +2306,10 @@ def index():
 def api_status():
     try:
         get_db().execute("SELECT 1")
-        return jsonify({"status": "ok", "database": "connected"})
+        return jsonify({"status": "ok", "database": "connected", "version": __version__})
     except Exception as e:
         log.error("[Health] database check failed: %s", e)
-        return jsonify({"status": "error", "database": "unavailable"}), 500
+        return jsonify({"status": "error", "database": "unavailable", "version": __version__}), 500
 
 
 # ---- Monitors CRUD ---- #
