@@ -61,6 +61,9 @@ PORT = int(os.environ.get("PORT", "8080"))
 URL_PREFIX = os.environ.get("URL_PREFIX", "").rstrip("/")
 # How often (seconds) the scheduler wakes up to look for due checks.
 SCHEDULER_INTERVAL = int(os.environ.get("SCHEDULER_INTERVAL", "30"))
+# How far to push a monitor's next_run when a check raises an unexpected
+# exception, so a persistent error can't re-run it every tick (defense in depth).
+SCHEDULER_ERROR_BACKOFF_MIN = int(os.environ.get("SCHEDULER_ERROR_BACKOFF_MIN", "5"))
 # Per-request CRL HTTP timeout (seconds).
 CRL_TIMEOUT = int(os.environ.get("CRL_TIMEOUT", "30"))
 # Number of history rows retained per monitor.
@@ -534,9 +537,18 @@ def validate_outbound_url(url):
     if not hostname:
         raise UnsafeURLError("missing host")
 
+    # urlsplit defers port parsing to attribute access: an out-of-range or
+    # non-numeric port raises a bare ValueError here, which our callers (which
+    # only expect UnsafeURLError / RequestException) would not catch — turning a
+    # typo'd port into an uncaught exception that escapes the whole check.
+    try:
+        port = parts.port
+    except ValueError:
+        raise UnsafeURLError("invalid port in URL")
+
     # Resolve every address the host maps to and check each one.
     try:
-        infos = socket.getaddrinfo(hostname, parts.port or 0, proto=socket.IPPROTO_TCP)
+        infos = socket.getaddrinfo(hostname, port or 0, proto=socket.IPPROTO_TCP)
     except socket.gaierror as e:
         raise UnsafeURLError(f"hostname does not resolve: {e}")
 
@@ -1036,11 +1048,25 @@ def _evaluate_tests(enabled, crl, this_update, next_update, issuer, cert,
 
 
 def _derive_status(checks, revoked):
-    """Overall monitor status from the per-test check dicts."""
+    """Overall monitor status from the per-test check dicts.
+
+    A ``Revoked`` verdict is only trustworthy when the CRL actually
+    authenticated: the ``revoked`` flag comes straight from a serial lookup in
+    the CRL body, so if the signature or issuer-match test failed, that hit came
+    from unauthenticated data. A forged/unsigned CRL (e.g. a MITM on a plain
+    http:// distribution point) could otherwise force a false ``Revoked``. When
+    authentication failed, fall through to ``Error`` instead. The reverse is
+    already safe: a forged CRL that omits the serial yields ``revoked=False``.
+    """
     failed = [c for c in checks if c["status"] == "fail"]
-    cert_check = next((c for c in checks if c["key"] == "cert_status"), None)
+    by_key = {c["key"]: c for c in checks}
+    sig = by_key.get("crl_signature")
+    issuer = by_key.get("issuer_match")
+    auth_failed = (sig is not None and sig["status"] == "fail") or \
+                  (issuer is not None and issuer["status"] == "fail")
+    cert_check = by_key.get("cert_status")
     cert_failed = cert_check is not None and cert_check["status"] == "fail"
-    if cert_failed and revoked:
+    if cert_failed and revoked and not auth_failed:
         return "Revoked"
     if failed:
         return "Error"
@@ -1068,6 +1094,13 @@ def _download_crl(url, timeout, max_bytes):
     """Validate egress, pin the IP, GET the CRL (capped). Returns
     (status_code, content, too_large). Raises UnsafeURLError / RequestException."""
     pin_host, pin_ip = validate_outbound_url(url)
+    # A scalar requests timeout caps the connect and the per-read idle time, not
+    # the total transfer: a trickle endpoint that sends a little data every few
+    # seconds stays under the idle timeout indefinitely and, because the
+    # scheduler runs checks serially on one thread, stalls all monitoring while
+    # /api/status still reports ok. Enforce an overall wall-clock budget too.
+    budget = max(timeout * 2, timeout + 30)
+    deadline = time.monotonic() + budget
     resp = _pinned_request(
         "GET", url, pin_host, pin_ip,
         headers={"Accept": "application/pkix-crl, application/x-pkcs7-crl, */*"},
@@ -1082,6 +1115,11 @@ def _download_crl(url, timeout, max_bytes):
             if len(content) > max_bytes:
                 too_large = True
                 break
+            if time.monotonic() > deadline:
+                # Surface as a RequestException so callers treat it as an
+                # unreachable endpoint (Error), the same as a timeout.
+                raise requests.exceptions.ConnectionError(
+                    f"CRL download exceeded the total time budget ({int(budget)}s)")
     finally:
         resp.close()
     return status, content, too_large
@@ -1481,7 +1519,36 @@ def _record_crl_snapshot(db, rid, now, result):
         )
 
 
+_check_locks = {}
+_check_locks_guard = threading.Lock()
+
+
+def _monitor_lock(rid):
+    """Return a per-monitor lock, created on first use. Bounded by the number
+    of monitors (documented scale < ~30), so it needs no pruning."""
+    with _check_locks_guard:
+        return _check_locks.setdefault(rid, threading.Lock())
+
+
 def check_monitor(db, row):
+    """Run a check for one monitor, serialized per monitor id.
+
+    The scheduler thread and a manual ``POST /api/monitors/<id>/check`` would
+    otherwise run this for the same monitor concurrently; both read the row
+    before the check and write stale values after it, producing duplicate
+    history rows (double-counted outages), double Uptime Kuma pushes, and lost
+    ``consecutive_failures`` updates. Serialize per monitor and re-read the row
+    inside the lock so each run reflects the one before it.
+    """
+    rid = row["id"]
+    with _monitor_lock(rid):
+        fresh = db.execute("SELECT * FROM monitors WHERE id=?", (rid,)).fetchone()
+        if fresh is None:  # deleted between selection and acquiring the lock
+            return None
+        return _run_monitor_check(db, fresh)
+
+
+def _run_monitor_check(db, row):
     rid = row["id"]
     alias = row["cert_alias"]
     debug = get_setting(db, "debug_logging") == "true"
@@ -1610,6 +1677,18 @@ def scheduler_loop():
                         check_monitor(db, row)
                     except Exception as e:  # never let one bad row kill the loop
                         log.exception("[Scheduler] check failed for id=%s: %s", row["id"], e)
+                        # Defense in depth: check_monitor normally advances
+                        # next_run itself; if it raised before doing so, push
+                        # next_run forward so an unexpected error can't hot-loop
+                        # this monitor every tick.
+                        try:
+                            backoff = (datetime.now(timezone.utc)
+                                       + timedelta(minutes=SCHEDULER_ERROR_BACKOFF_MIN)).isoformat()
+                            db.execute("UPDATE monitors SET next_run=? WHERE id=?",
+                                       (backoff, row["id"]))
+                            db.commit()
+                        except Exception:
+                            log.exception("[Scheduler] could not back off id=%s", row["id"])
         except Exception as e:
             log.exception("[Scheduler] loop error: %s", e)
         time.sleep(SCHEDULER_INTERVAL)
