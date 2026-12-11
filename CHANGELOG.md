@@ -9,9 +9,15 @@ with a `v` prefix (e.g. `v1.2.0`).
 ## [v1.2.1] - 2026-12-11
 
 ### Added
-- **Running version on the page.** The header now shows the running app version
-  (e.g. `v1.2.0`, read server-side from the single-source-of-truth `__version__`),
-  and `/api/status` returns a `version` field for programmatic checks.
+- **See the running version on the page.** The web UI header now shows the
+  running application version next to the "CRL Monitor" title (e.g. `v1.2.1`), so
+  you can confirm at a glance which build is serving the page — useful after a
+  deploy, or when more than one instance is in play.
+- **Version in the status API.** `/api/status` now returns a `version` field for
+  scripted and monitoring checks (e.g.
+  `{"status":"ok","database":"connected","version":"1.2.1"}`). The page and the
+  API both read it from a single server-side source of truth (`__version__`), so
+  the header, the API response, and the published image tag always agree.
 
 ## [v1.2.0] - 2026-12-11
 
