@@ -6,6 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with a `v` prefix (e.g. `v1.2.0`).
 
+## [Unreleased]
+
+### Fixed
+- **The scheduler no longer hot-loops on a bad monitor URL** (#18). A CRL or
+  Uptime Kuma URL with an out-of-range or non-numeric port raised an uncaught
+  `ValueError`, so the monitor was retried every scheduler tick and a manual
+  check returned HTTP 500. The port is now parsed into the normal policy error
+  (treated as unreachable), and the scheduler pushes a monitor's `next_run`
+  forward if a check ever raises unexpectedly.
+- **A slow-drip CRL endpoint can no longer stall all monitoring** (#19).
+  `_download_crl` now enforces an overall wall-clock budget in addition to the
+  per-read timeout, so a trickling or black-holed distribution point is treated
+  as unreachable instead of pinning the single scheduler thread indefinitely
+  (which silently stopped every monitor while `/api/status` still reported ok).
+- **A manual check no longer races the scheduler** (#20). Checks are serialized
+  per monitor and the row is re-read inside the lock, preventing duplicate
+  history rows (double-counted outages), double Uptime Kuma pushes, and lost
+  `consecutive_failures` updates when a manual check overlaps a scheduled one.
+
+### Security
+- **A forged or unsigned CRL can no longer force a false "Revoked"** (#28). A
+  `Revoked` verdict is now trusted only when the CRL authenticated; if the
+  signature or issuer-match test failed, the overall status is `Error` instead
+  of reporting an attacker-supplied revocation as authoritative. (The reverse
+  direction was already safe — a CRL that omits the serial never yields a false
+  `Valid`.)
+
 ## [v1.2.1] - 2026-12-11
 
 ### Added
