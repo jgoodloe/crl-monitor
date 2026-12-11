@@ -9,10 +9,18 @@
 #     "pytest" status check to pass before merging — this is what makes
 #     `--auto` actually wait for CI instead of merging immediately.
 #
-# Docs: https://docs.github.com/code-security/dependabot/working-with-dependabot/automating-dependabot-with-github-actions
+# Trigger: plain `pull_request` (NOT pull_request_target). GitHub blocks
+# pull_request_target by default on public repositories (effective 2 Dec 2026),
+# which made this workflow fail to *start* ("startup_failure") on every PR.
+# `pull_request` is GitHub's recommended trigger for Dependabot auto-merge and is
+# safe here because the job runs no PR-authored code — only fetch-metadata and
+# the gh CLI. Dependabot honours the explicit `permissions:` block below on
+# pull_request events, so the token still has the write scopes needed to merge.
+#
+# Docs: https://docs.github.com/en/code-security/tutorials/secure-your-dependencies/automate-dependabot-with-actions
 name: Dependabot auto-merge
 
-on: pull_request_target
+on: pull_request
 
 permissions:
   contents: write
