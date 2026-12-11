@@ -1,0 +1,98 @@
+# Sync a published GitHub Release's notes with its CHANGELOG section.
+#
+# Why this exists: the release pipeline (docker-publish.yml) generates each
+# Release's body from that version's CHANGELOG.md section at tag-push time. If
+# the CHANGELOG entry is edited *after* the release is published, the Release
+# page keeps the stale text. This workflow re-generates the body for an
+# existing release from the current CHANGELOG on the branch it is dispatched
+# from — using the in-Actions token, which (unlike an external client) is
+# allowed to edit releases. It updates the body ONLY: it does not rebuild or
+# re-push the image, and it never moves the tag.
+#
+# Usage: Actions tab -> "Sync release notes from CHANGELOG" -> Run workflow,
+# enter the tag (e.g. v1.2.1). Dispatch it from the branch whose CHANGELOG
+# holds the corrected notes (normally main). It refuses to run for a tag that
+# has no existing Release, so it can never create a stray release.
+name: Sync release notes from CHANGELOG
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Existing release tag to sync (e.g. v1.2.1)."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    name: Sync release body from CHANGELOG
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Validate version input
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ! printf '%s' "$VERSION" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::version must look like vX.Y.Z (got: '$VERSION')" >&2
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build release body from CHANGELOG.md
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          # Everything between "## [<ver>]" and the next "## " heading — the
+          # same extraction docker-publish.yml uses at release time. The
+          # closing bracket in the match stops v1.2.1 matching v1.2.10.
+          awk -v ver="$VERSION" '
+            !found && index($0, "## [" ver "]") == 1 { found=1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if ! grep -q "[^[:space:]]" release-notes.md; then
+            echo "::error::No CHANGELOG.md section found for $VERSION (expected a '## [$VERSION] - ...' heading)" >&2
+            exit 1
+          fi
+          {
+            echo ""
+            echo "---"
+            echo ""
+            echo "Container image for this release:"
+            echo ""
+            echo '```'
+            echo "docker pull ghcr.io/${GITHUB_REPOSITORY}:${VERSION}"
+            echo '```'
+          } >> release-notes.md
+          echo "----- generated release body -----"
+          cat release-notes.md
+
+      - name: Update the GitHub Release (body only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          # Guard: the Release must already exist. Looking it up by tag also
+          # gives us its id, so the PATCH touches exactly this release's body
+          # and nothing else (no tag move, no latest-flag change).
+          if ! id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$VERSION" --jq '.id' 2>/dev/null); then
+            echo "::error::No existing GitHub Release for $VERSION — refusing to create one." >&2
+            exit 1
+          fi
+          jq -Rs '{body: .}' release-notes.md > payload.json
+          url=$(gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" --input payload.json --jq '.html_url')
+          echo "Updated release body: $url"
+          {
+            echo "### Synced release notes for \`$VERSION\`"
+            echo ""
+            echo "$url"
+          } >> "$GITHUB_STEP_SUMMARY"
