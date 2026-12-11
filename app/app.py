@@ -2827,4 +2827,5 @@ if URL_PREFIX:
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=PORT)
+    # Dev server only; production serves via gunicorn (see Dockerfile/entrypoint).
+    app.run(host="0.0.0.0", port=PORT)  # nosemgrep # nosec B104
