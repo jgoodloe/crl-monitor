@@ -1,0 +1,19 @@
+# Documented scan exceptions, consumed by the image CVE gate via --ignorefile.
+# Each entry must carry a statement that survives an audit; delete entries when
+# they stop being true.
+vulnerabilities:
+  # setuptools path traversal in PackageIndex.download() (easy_install
+  # machinery). The only setuptools<78.1.1 Trivy finds in the image is the
+  # version pinned inside pip's own _vendor/vendor.txt SBOM — pip vendors ONLY
+  # setuptools' pkg_resources module, so the vulnerable PackageIndex code is
+  # not actually present in the artifact; even the newest pip still pins
+  # setuptools 70.3.0 there, so no pip/setuptools upgrade can ever clear it.
+  # The real, importable setuptools in site-packages is floored at >=78.1.1 by
+  # the Dockerfile's pip install step, which this ignore does not affect
+  # version-wise: if that floor were ever lowered, the gate's table would show
+  # a real finding, so revisit this entry if the Dockerfile changes.
+  - id: CVE-2025-47273
+    statement: >-
+      Flagged copy is pip's vendored setuptools pin (pkg_resources only);
+      the vulnerable PackageIndex module is not shipped. Site-packages
+      setuptools is floored at >=78.1.1 by the Dockerfile.
