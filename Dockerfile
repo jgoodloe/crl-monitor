@@ -21,7 +21,12 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Upgrade the base image's bundled build tooling before installing deps: the
+# slim base ships an older setuptools/pip that the image CVE gate flags as a
+# fixable HIGH (e.g. setuptools CVE-2025-47273, fixed in 78.1.1). Pulling the
+# patched versions clears it so a release image can publish.
+RUN pip install --no-cache-dir --upgrade "pip" "setuptools>=78.1.1" "wheel" \
+    && pip install --no-cache-dir -r requirements.txt
 
 COPY app/ ./app/
 
