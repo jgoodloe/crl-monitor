@@ -107,7 +107,8 @@ jobs:
           cache-to: type=gha,mode=max
 
       # Gate 3 — scan the built image (base image + OS packages). Fail on
-      # fixable HIGH/CRITICAL BEFORE anything is published.
+      # fixable HIGH/CRITICAL BEFORE anything is published. Audited, documented
+      # false positives live in .trivyignore.yaml (consumed via trivyignores).
       - name: Trivy gate — scan built image
         uses: aquasecurity/trivy-action@v0.36.0
         with:
@@ -117,6 +118,7 @@ jobs:
           ignore-unfixed: true
           exit-code: "1"
           format: table
+          trivyignores: .trivyignore.yaml
 
       # Reached only when tests + dep scan + image scan all passed.
       - name: Push image
