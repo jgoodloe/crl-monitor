@@ -449,6 +449,8 @@ All endpoints are under `<prefix>/api`:
 | GET | `/api/monitors/{id}` | Get one monitor (includes PEM). |
 | PUT | `/api/monitors/{id}` | Update a monitor. |
 | DELETE | `/api/monitors/{id}` | Delete a monitor. |
+| GET | `/api/monitors/export` | **Admin:** download all monitor config as portable JSON (no secrets). |
+| POST | `/api/monitors/import` | **Admin:** upsert monitors from that JSON (keyed by `cert_alias`). |
 | POST | `/api/monitors/{id}/check` | Run a check now. |
 | POST | `/api/monitors/{id}/enable` | Enable the monitor (audited). |
 | POST | `/api/monitors/{id}/disable` | Disable the monitor (audited). |
@@ -489,6 +491,62 @@ with:
 ```bash
 docker compose exec crl-monitor sh -c "cat /data/crl_monitor.db" > backup.db
 ```
+
+### Config import / export
+
+The **Settings** dialog (and the `GET /api/monitors/export` /
+`POST /api/monitors/import` endpoints) let an admin snapshot and restore every
+monitor's **configuration** as portable JSON — handy for backup, review in git,
+or migrating between instances.
+
+The export document looks like:
+
+```json
+{
+  "format": "crl-monitor-config",
+  "version": 1,
+  "app_version": "1.x.y",
+  "exported_at": "2026-01-01T00:00:00+00:00",
+  "monitors": [
+    {
+      "cert_alias": "example",
+      "cert_pem": "-----BEGIN CERTIFICATE-----\n…",
+      "issuer_pem": "-----BEGIN CERTIFICATE-----\n…",
+      "crl_uri": "http://crl.example/ca.crl",
+      "frequency_min": 60,
+      "enabled": true,
+      "tests": ["cert_status", "crl_signature"],
+      "response_time_ms": null,
+      "schedule_mode": null,
+      "safety_window_min": null,
+      "retry_min": null,
+      "uptime_kuma_url_set": true
+    }
+  ],
+  "settings": { "...non-secret global settings..." }
+}
+```
+
+What is **not** exported: internal database ids, all runtime/measurement state
+(status, last run, failure counters, last CRL number, …), and **any secret**.
+In particular the **Uptime Kuma push URL embeds a secret token**, so its value
+is never exported — only the boolean `uptime_kuma_url_set` tells you one was
+configured, and you must re-enter it after an import. Auth credentials and the
+session secret are environment-only and never touch the database or an export.
+The global `settings` block is included for reference only; **import ignores it
+and only upserts monitors**.
+
+Import validates every record the same way the create form does and **upserts
+idempotently keyed by `cert_alias`** (update if the alias already exists, else
+create). A malformed record is reported as `failed` with a reason and does
+**not** abort the batch — the response is a per-record result list plus
+`created` / `updated` / `failed` counts. It accepts either an export document
+or a bare JSON array of monitor objects.
+
+> **Access control.** Import/export are gated to administrators (the user
+> `is_admin` flag; in open/single-user mode the implicit anonymous principal is
+> an admin). The app has no full role model yet — when RBAC lands, the
+> `_require_admin()` helper is the single place that tightens this.
 
 ## Tests
 
