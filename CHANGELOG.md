@@ -36,6 +36,14 @@ with a `v` prefix (e.g. `v1.2.0`).
 - **Rate-limit buckets are now bounded** (#24). The per-client-IP token-bucket
   map is pruned of fully-refilled idle entries once it grows large, so it can
   no longer grow without bound over a long-running container's lifetime.
+- **Maintenance windows now suppress the Uptime Kuma push** (#68). A check whose
+  time falls inside an active maintenance window (scoped to that monitor, or a
+  global window) no longer sends an outbound Uptime Kuma heartbeat, so planned
+  work doesn't register as downtime in the external monitor. The check still
+  runs and its status/history are recorded; the suppressed push is recorded as
+  a `maint` outcome and shown in the UI. A reusable `_in_maintenance_window`
+  helper is the single choke point for this, so future notification channels
+  share one definition of "in maintenance".
 
 ### Security
 - **A forged or unsigned CRL can no longer force a false "Revoked"** (#28). A

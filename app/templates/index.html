@@ -680,14 +680,16 @@ function kumaLabel(s) {
   return ({ ok: 'Uptime Kuma: pushed ✓',
             blocked: 'Uptime Kuma: blocked by egress policy',
             error: 'Uptime Kuma: network error',
-            failed: 'Uptime Kuma: not acknowledged' })[s] || '';
+            failed: 'Uptime Kuma: not acknowledged',
+            maint: 'Uptime Kuma: suppressed (maintenance window)' })[s] || '';
 }
 // Persistent per-row indicator of the last Uptime Kuma push (only when a URL
 // is configured, i.e. last_kuma_push is set).
 function kumaRowTag(r) {
   if (!r.last_kuma_push) return '';
-  const color = r.last_kuma_push === 'ok' ? 'var(--good)' : 'var(--warn)';
-  return `<div class="small" style="margin-top:4px;color:${color}">${esc(kumaLabel(r.last_kuma_push))}</div>`;
+  const s = r.last_kuma_push;
+  const color = s === 'ok' ? 'var(--good)' : (s === 'maint' ? 'var(--muted)' : 'var(--warn)');
+  return `<div class="small" style="margin-top:4px;color:${color}">${esc(kumaLabel(s))}</div>`;
 }
 
 async function checkNow(id) {

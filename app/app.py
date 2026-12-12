@@ -1651,8 +1651,19 @@ def _run_monitor_check(db, row):
     # Push the CRL metadata (CA, CRL number, revoked count, time remaining,
     # next update) — the same data captured for the CRL Data history — and
     # record the push outcome so it can be surfaced in the UI / check response.
-    kuma_result = push_to_uptime_kuma(row["uptime_kuma_url"], result.status,
-                                      _kuma_message(result), kuma_logging)
+    #
+    # An active maintenance window suppresses the outbound push entirely (the
+    # check above, including its history/status row, is still recorded). This is
+    # the single choke point for maintenance-aware notifications: future
+    # channels reuse _in_maintenance_window here rather than re-querying windows.
+    if _in_maintenance_window(db, rid, now):
+        kuma_result = "maint"
+        if debug:
+            log.info("[Worker] '%s' in maintenance window; suppressing Uptime Kuma push",
+                     alias)
+    else:
+        kuma_result = push_to_uptime_kuma(row["uptime_kuma_url"], result.status,
+                                          _kuma_message(result), kuma_logging)
     db.execute("UPDATE monitors SET last_kuma_push=? WHERE id=?", (kuma_result, rid))
     db.commit()
     result.kuma_push = kuma_result
@@ -1816,6 +1827,32 @@ def _disabled_intervals(db, rid, win_start, win_end):
     if state == "disabled" and since is not None:
         spans.append((since, win_end))  # still disabled now
     return _clip_intervals(spans, win_start, win_end)
+
+
+def _in_maintenance_window(db, monitor_id, at=None):
+    """True when ``at`` falls inside an active maintenance window for this
+    monitor or a global window (``monitor_id IS NULL``).
+
+    ``at`` defaults to now (UTC); a naive datetime is treated as UTC. Mirrors
+    ``_maintenance_intervals``' query of ``maintenance_windows`` and its
+    start_ts/end_ts timezone handling (``_parse_ts``), and treats a window as
+    the closed span ``[start, end]``. Kept standalone so the check path and
+    future notification channels share one definition of "in maintenance".
+    """
+    if at is None:
+        at = datetime.now(timezone.utc)
+    elif at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    rows = db.execute(
+        "SELECT start_ts, end_ts FROM maintenance_windows "
+        "WHERE monitor_id=? OR monitor_id IS NULL",
+        (monitor_id,),
+    ).fetchall()
+    for r in rows:
+        s, e = _parse_ts(r["start_ts"]), _parse_ts(r["end_ts"])
+        if s and e and s <= at <= e:
+            return True
+    return False
 
 
 def _maintenance_intervals(db, rid, win_start, win_end):
