@@ -336,19 +336,26 @@ recorded but no longer flips the monitor to an error.
 | **Issuing Distribution Point** | The CRL's `issuingDistributionPoint` scope is consistent with the certificate (user/CA/attribute-cert scope) and the fetched URL. An absent IDP passes (the extension is optional). Off by default. |
 | **Delta CRL** | Follows the **Freshest CRL** pointer, fetches and verifies the delta CRL (Delta CRL Indicator + signature), and applies its entries over the base when determining revocation. Passes when no delta is referenced. Off by default. |
 | **Response-time threshold** | The CRL download round-trip is under a configurable limit (ms). Off by default. |
+| **Monitored certificate expiry** | The monitored certificate's own `notAfter` (read via the tz-aware accessor). **Warns** while it expires within `CRL_CERT_EXPIRY_WARN_DAYS` (default 30) and **fails** once it has expired; the message reports the days remaining (or days overdue). A warning does not fail the monitor's overall status; an expired certificate does. Off by default. |
+| **Issuer certificate expiry** | The same check applied to the issuer certificate — warn as it approaches `notAfter`, fail once expired. Off by default. |
+
+The expiry warning window is set globally by the `CRL_CERT_EXPIRY_WARN_DAYS`
+environment variable (default `30`) and can be overridden at runtime via the
+`cert_expiry_warn_days` setting (DB-over-env, like the other defaults).
 
 Selection works at two levels:
 
 - **Global default** (Settings → *Default verification tests*) applies to every
   monitor that doesn't override it. Stored in the `default_tests` setting. The
   default set is everything *except* **CRL Number**, **Signature algorithm
-  strength**, **Issuing Distribution Point**, **Delta CRL**, and
-  **Response-time threshold**, which are opt-in.
+  strength**, **Issuing Distribution Point**, **Delta CRL**,
+  **Response-time threshold**, **Monitored certificate expiry**, and
+  **Issuer certificate expiry**, which are opt-in.
 - **Per monitor** (Add/Edit → *Verification tests*) either inherits the global
   default or pins its own set.
 
 The dashboard shows a coloured pill per test on each monitor's row (green =
-pass, red = fail, grey = skipped), and the overall status reflects only the
+pass, amber = warn, red = fail, grey = skipped), and the overall status reflects only the
 tests you enabled — e.g. disabling **Certificate revocation status** means a
 revoked cert won't flip the monitor to `Revoked`. These per-check pills can be
 hidden globally with **Settings → Show the tests that were run** (the

@@ -8,6 +8,17 @@ with a `v` prefix (e.g. `v1.2.0`).
 
 ## [Unreleased]
 
+### Added
+- **Certificate & issuer expiry warning tests** (#73). Two new opt-in evaluation
+  tests, `cert_expiry` and `issuer_expiry`, check the monitored certificate's
+  and the issuer certificate's own `notAfter` (read via the tz-aware
+  `not_valid_after_utc` accessor). Each **warns** while the certificate expires
+  within `CRL_CERT_EXPIRY_WARN_DAYS` (default 30) and **fails** once it has
+  expired, with the days remaining (or days overdue) in the check message. A
+  warning does not fail the monitor's status; an expired certificate does. The
+  window is configurable at runtime via the `cert_expiry_warn_days` setting
+  (DB-over-env). Off by default, like the other threshold-driven tests.
+
 ### Fixed
 - **The scheduler no longer hot-loops on a bad monitor URL** (#18). A CRL or
   Uptime Kuma URL with an out-of-range or non-numeric port raised an uncaught
