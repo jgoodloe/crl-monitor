@@ -56,14 +56,15 @@ def _insert_monitor(m, **cols):
         "status": "Unknown",
         "last_run": None, "next_update": None,
         "response_ms": None, "consecutive_failures": 0,
+        "enabled": 0,  # seed disabled so the import-time scheduler can't mutate rows mid-test
     }
     row.update(cols)
     db = m.raw_db()
     cur = db.execute(
         "INSERT INTO monitors (cert_alias, cert_pem, issuer_pem, status, last_run, "
-        "next_update, response_ms, consecutive_failures, created_at, updated_at) "
+        "next_update, response_ms, consecutive_failures, enabled, created_at, updated_at) "
         "VALUES (:cert_alias, :cert_pem, :issuer_pem, :status, :last_run, "
-        ":next_update, :response_ms, :consecutive_failures, :c, :u)",
+        ":next_update, :response_ms, :consecutive_failures, :enabled, :c, :u)",
         {**row, "c": m.now_iso(), "u": m.now_iso()},
     )
     rid = cur.lastrowid
