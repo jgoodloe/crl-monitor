@@ -211,6 +211,13 @@ of how access control is handled.
 - **Direct exposure.** `docker-compose.yml` binds to `127.0.0.1`. If you expose
   the container directly, set `TRUSTED_PROXY_HOPS=0` so clients can't spoof
   `X-Forwarded-*` headers.
+- **Non-root container.** The image runs as a dedicated unprivileged user
+  (`appuser`, uid `10001`), not root, so a code-execution bug while parsing
+  untrusted CRL data can't immediately yield root in the container. Port `8080`
+  is unprivileged and the only runtime write is `/data`. **Upgrading an existing
+  deployment:** a pre-existing `crl_data` volume holds root-owned files — run
+  `docker compose run --rm --user root crl-monitor chown -R 10001:10001 /data`
+  once before starting the new container. Fresh deployments need no action.
 - **HTTP security headers.** Every response carries a set of defence-in-depth
   headers: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
   `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, a
