@@ -23,6 +23,59 @@ with a `v` prefix (e.g. `v1.2.0`).
   particular the token-bearing Uptime Kuma push URL is omitted (only a boolean
   `uptime_kuma_url_set` is reported). Gated to administrators via the existing
   `is_admin` flag; a comment/README note marks where RBAC will tighten this.
+- **Read-only API tokens** (#71). Non-interactive clients can authenticate with a
+  bearer token (`Authorization: Bearer crlm_<id>_<secret>`) instead of a session.
+  A valid, non-revoked token grants **`GET`-only** access to the JSON API; any
+  mutating method is refused with HTTP 403. Admins create and revoke tokens from
+  the new **API Tokens** UI (and the admin-only `GET/POST /api/tokens`,
+  `POST /api/tokens/<id>/revoke` endpoints). The plaintext is shown exactly once
+  at creation; only an **argon2id** hash is stored, and listings never expose the
+  hash or plaintext. `last_used_at` is tracked per token.
+- **Viewer / admin roles (RBAC)** (#72). Accounts now have an **admin**
+  (full access) or **viewer** (read-only) role, enforced **server-side** — viewers
+  may read but every create/update/delete, enable/disable, settings change,
+  maintenance and history edit is refused with HTTP 403. OIDC group membership
+  maps to admin via the new `CRL_OIDC_ADMIN_GROUPS` (fail-closed: not in a listed
+  group ⇒ viewer; re-evaluated each login when configured). The break-glass admin
+  is always an admin, and existing accounts are backfilled to admin once on
+  upgrade to preserve current behavior. `/api/auth/me` now reports the role, and
+  the UI hides admin-only controls for viewers (server enforcement is
+  authoritative). Open mode is unchanged (the anonymous principal is a full admin).
+- **Native notification channels: email (SMTP) and a generic webhook** (#69).
+  Beyond the Uptime Kuma heartbeat, the app can now send its own alerts on a
+  monitor going **down** and **recovering**.
+  - Alerts fire only on status **transitions**, not on every check, and are
+    flap-suppressed: a "down" alert fires only after a configurable number of
+    consecutive failing checks (`CRL_ALERT_FAILURE_THRESHOLD`, default `2`), a
+    "recovered" alert fires once when it returns, and intermediate flaps are
+    swallowed. The decision is a pure function (`compute_alert_transition`) with
+    its state persisted on each monitor (new `alert_failures` / `alert_active`
+    columns, migrated additively).
+  - **Maintenance-aware:** during an active maintenance window the flap state
+    machine is *held* (it does not advance toward a "down" alert) and no
+    notification is sent — the same choke point that already suppresses the
+    Uptime Kuma push.
+  - **Email:** `smtplib` with STARTTLS, implicit-TLS (SMTPS) and plain
+    transports; host/port/from/to/timeout/security are editable in **Settings**
+    (seeded from `CRL_SMTP_*` env vars). The SMTP host is validated against the
+    same SSRF/egress policy as outbound URLs before connecting. SMTP
+    **username/password are env-only secrets** and are never stored in the DB,
+    returned by the API, or logged.
+  - **Webhook:** POSTs a JSON payload through the same `validate_outbound_url` +
+    pinned-IP path as every other outbound request (so internal/blocked targets
+    are refused). The webhook URL may carry a token, so it is stored **masked**
+    and revealed only via a CSRF-guarded admin endpoint; it is never logged in
+    full.
+  - A **Send test** button and endpoint exercise each configured channel.
+- **Per-check response-time history (latency trends)** (#75). A new
+  `GET /api/monitors/{id}/response-times?limit=N` endpoint returns a bounded
+  series of recent samples (`{timestamp, response_ms, status}`), ordered
+  oldest-first (chronological) so it plots left-to-right. It reuses the existing
+  `crl_snapshots` time series (which already records a `response_ms` per check),
+  so no new storage was added; checks that measured no download are omitted.
+  `limit` defaults to 100 and is clamped to `[1, 1000]`. The dashboard now draws
+  a small dependency-free inline-SVG latency sparkline in each monitor's
+  Download column.
 
 ### Fixed
 - **The scheduler no longer hot-loops on a bad monitor URL** (#18). A CRL or
@@ -52,6 +105,14 @@ with a `v` prefix (e.g. `v1.2.0`).
 - **Rate-limit buckets are now bounded** (#24). The per-client-IP token-bucket
   map is pruned of fully-refilled idle entries once it grows large, so it can
   no longer grow without bound over a long-running container's lifetime.
+- **Maintenance windows now suppress the Uptime Kuma push** (#68). A check whose
+  time falls inside an active maintenance window (scoped to that monitor, or a
+  global window) no longer sends an outbound Uptime Kuma heartbeat, so planned
+  work doesn't register as downtime in the external monitor. The check still
+  runs and its status/history are recorded; the suppressed push is recorded as
+  a `maint` outcome and shown in the UI. A reusable `_in_maintenance_window`
+  helper is the single choke point for this, so future notification channels
+  share one definition of "in maintenance".
 
 ### Security
 - **A forged or unsigned CRL can no longer force a false "Revoked"** (#28). A
