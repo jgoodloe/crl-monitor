@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with a `v` prefix (e.g. `v1.2.0`).
 
+## [Unreleased]
+
+### Security
+- **HTTP security headers** on every response, via an `@app.after_request`
+  hook. Adds `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, a
+  restrictive `Permissions-Policy` (denies geolocation/camera/microphone/
+  payment/usb), and a locked-down baseline `Content-Security-Policy`
+  (`default-src 'self'`; `frame-ancestors 'none'`; `object-src 'none'`;
+  `base-uri 'none'`; `connect-src`/`form-action`/`img-src`/`font-src` scoped to
+  `'self'`, with `img-src` also allowing `data:`). `script-src`/`style-src`
+  keep `'unsafe-inline'` because the single-page UI relies on inline scripts,
+  styles, and `onclick` handlers — the CSP therefore hardens framing and
+  resource injection rather than inline-script XSS (tightening to a nonce
+  policy would require removing the inline handlers first). HTTP Strict
+  Transport Security (`max-age=31536000; includeSubDomains`) is emitted only
+  when `CRL_SESSION_COOKIE_SECURE` is true, so it is never advertised on a
+  plain-HTTP deployment. Each header uses `setdefault`, so a route may still
+  override it. No new dependency is added.
+
 ## [v1.3.0] - 2026-12-12
 
 ### Added
