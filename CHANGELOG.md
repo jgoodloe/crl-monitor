@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with a `v` prefix (e.g. `v1.2.0`).
 
-## [Unreleased]
+## [v1.3.1] - 2026-12-12
 
 ### Security
 - **HTTP security headers** on every response, via an `@app.after_request`
@@ -264,7 +264,8 @@ checks, uptime reporting, and CRL-metadata history.
 - Packaging: Docker image published to GHCR and a `docker-compose.yml` for a
   single-container deployment.
 
-[Unreleased]: https://github.com/jgoodloe/crl-monitor/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/jgoodloe/crl-monitor/compare/v1.3.1...HEAD
+[v1.3.1]: https://github.com/jgoodloe/crl-monitor/compare/v1.3.0...v1.3.1
 [v1.3.0]: https://github.com/jgoodloe/crl-monitor/compare/v1.2.1...v1.3.0
 [v1.2.1]: https://github.com/jgoodloe/crl-monitor/compare/v1.2.0...v1.2.1
 [v1.2.0]: https://github.com/jgoodloe/crl-monitor/compare/v1.1.3...v1.2.0
