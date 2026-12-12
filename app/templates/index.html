@@ -141,7 +141,8 @@
     <span class="muted small" id="whoami"></span>
     <button class="secondary" onclick="openReports()">Reports</button>
     <button class="secondary" onclick="openSettings()">Settings</button>
-    <button onclick="openForm()">+ Add monitor</button>
+    <button class="secondary" data-admin-only onclick="openTokens()">API Tokens</button>
+    <button data-admin-only onclick="openForm()">+ Add monitor</button>
     <button class="secondary" id="logoutBtn" style="display:none" onclick="doLogout()">Logout</button>
   </div>
 </header>
@@ -394,7 +395,28 @@
 
     <div class="modal-actions">
       <button class="secondary" onclick="closeSettings()">Cancel</button>
-      <button onclick="saveSettings()">Save</button>
+      <button data-admin-only onclick="saveSettings()">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- API Tokens modal (admin only) -->
+<div class="overlay" id="tokensOverlay">
+  <div class="modal wide">
+    <h2>API Tokens</h2>
+    <p class="muted small">Read-only bearer tokens for the JSON API. A token grants
+      <b>GET-only</b> access; it can never change anything. The secret is shown
+      <b>once</b> at creation and only its hash is stored — copy it now, it can't be
+      recovered.</p>
+    <div class="rep-controls" style="margin-top:8px">
+      <div style="flex:1;min-width:160px"><label style="margin:0 0 4px">Name</label>
+        <input type="text" id="tok_name" placeholder="e.g. grafana-scraper" maxlength="100"></div>
+      <div><button onclick="createToken()">Create token</button></div>
+    </div>
+    <div id="tok_new" class="errors" style="display:none; word-break:break-all"></div>
+    <div id="tok_list" style="margin-top:12px"></div>
+    <div class="modal-actions">
+      <button class="secondary" onclick="closeTokens()">Close</button>
     </div>
   </div>
 </div>
@@ -590,6 +612,7 @@ async function load() {
     document.getElementById('empty').style.display = data.length ? 'none' : 'block';
     document.getElementById('table').style.display = data.length ? 'table' : 'none';
     rows.innerHTML = '';
+    const admin = isAdmin();
     for (const r of data) {
       const tr = document.createElement('tr');
       tr.innerHTML = `
@@ -601,13 +624,13 @@ async function load() {
         <td class="small">${fmt(r.last_run)}</td>
         <td class="small">${r.frequency_min}m</td>
         <td><div class="actions">
-          <button class="secondary tiny" onclick="checkNow(${r.id})">Check</button>
-          <button class="secondary tiny" onclick="toggleEnabled(${r.id}, ${r.enabled ? 'true' : 'false'})">${r.enabled ? 'Disable' : 'Enable'}</button>
+          ${admin ? `<button class="secondary tiny" onclick="checkNow(${r.id})">Check</button>
+          <button class="secondary tiny" onclick="toggleEnabled(${r.id}, ${r.enabled ? 'true' : 'false'})">${r.enabled ? 'Disable' : 'Enable'}</button>` : ''}
           <button class="secondary tiny" onclick="showHist(${r.id})">History</button>
           <button class="secondary tiny" onclick="showCrlData(${r.id})">CRL Data</button>
-          <button class="secondary tiny" onclick="editRow(${r.id})">Edit</button>
+          ${admin ? `<button class="secondary tiny" onclick="editRow(${r.id})">Edit</button>
           <button class="secondary tiny" onclick="cloneRow(${r.id})">Clone</button>
-          <button class="danger tiny" onclick="delRow(${r.id})">Del</button>
+          <button class="danger tiny" onclick="delRow(${r.id})">Del</button>` : ''}
         </div></td>`;
       rows.appendChild(tr);
     }
@@ -1043,11 +1066,11 @@ function downtimeRow(d, showMonitor) {
     <span class="small">${fmt(d.start)}</span>
     <span class="small">${fmtDur(d.duration_s)}</span>
     <span><span class="badge ${d.status}">${d.status}</span> ${mon}${esc(d.reason || '')}${tag}${uex}
-      <div class="dt-comment">
+      ${isAdmin() ? `<div class="dt-comment">
         <input type="text" id="cmt_${d.hist_id}" placeholder="Add a comment…" value="${esc(d.comment || '')}">
         <button class="secondary tiny" onclick="saveComment(${d.hist_id})">Save</button>
         <button class="secondary tiny" onclick="toggleOutage(${d.hist_id}, ${d.user_excluded ? 'true' : 'false'})">${btn}</button>
-      </div>
+      </div>` : (d.comment ? `<div class="dt-comment muted small">${esc(d.comment)}</div>` : '')}
     </span></div>`;
 }
 
@@ -1097,19 +1120,20 @@ async function renderMaint() {
   const rows = await (await fetch(API('/maintenance'))).json();
   const monOpts = '<option value="">All monitors</option>'
     + repMonitors.map(m => `<option value="${m.id}">${esc(m.cert_alias)}</option>`).join('');
-  const add = `<div class="uptime-card"><b>Add maintenance window</b>
+  const admin = isAdmin();
+  const add = admin ? `<div class="uptime-card"><b>Add maintenance window</b>
     <div class="rep-controls" style="margin-top:8px">
       <div><label style="margin:0 0 4px">Monitor</label><select id="mw_mon">${monOpts}</select></div>
       <div><label style="margin:0 0 4px">Start</label><input type="datetime-local" id="mw_start"></div>
       <div><label style="margin:0 0 4px">End</label><input type="datetime-local" id="mw_end"></div>
       <div style="flex:1;min-width:140px"><label style="margin:0 0 4px">Comment</label><input type="text" id="mw_comment" placeholder="reason"></div>
       <div><button onclick="addMaint()">Add</button></div>
-    </div></div>`;
+    </div></div>` : '';
   const list = rows.length ? rows.map(w => {
     const who = w.monitor_id == null ? 'All monitors'
       : ((repMonitors.find(m => m.id === w.monitor_id) || {}).cert_alias || ('#' + w.monitor_id));
     return `<div class="maint-row"><span><b>${esc(who)}</b> · ${fmt(w.start_ts)} → ${fmt(w.end_ts)}${w.comment ? ' · ' + esc(w.comment) : ''}</span>
-      <button class="danger tiny" onclick="delMaint(${w.id})">Delete</button></div>`;
+      ${admin ? `<button class="danger tiny" onclick="delMaint(${w.id})">Delete</button>` : ''}</div>`;
   }).join('') : '<div class="muted small" style="margin-top:8px">No maintenance windows defined.</div>';
   body.innerHTML = add + list;
 }
@@ -1140,7 +1164,15 @@ document.querySelectorAll('.overlay').forEach(o =>
   }));
 
 // ---- Authentication ----
-let AUTH = { required: false, oidc: false, user: null };
+let AUTH = { required: false, oidc: false, user: null, admin: true };
+
+// True when the signed-in principal may change state. Open mode (no auth) and
+// any admin user are full admins; viewers are read-only. The server enforces
+// this authoritatively — this only hides controls that would 403 anyway.
+function isAdmin() {
+  if (!AUTH.required) return true;
+  return !!(AUTH.user && AUTH.user.role === 'admin');
+}
 
 async function checkAuth() {
   try {
@@ -1152,12 +1184,25 @@ async function checkAuth() {
     if (cfg.oidc_login_url) document.getElementById('ssoLink').href = cfg.oidc_login_url;
   } catch (e) { AUTH.required = true; }   // fail closed: show the gate
 
-  if (!AUTH.required) { showApp(null); return true; }
+  if (!AUTH.required) { AUTH.user = null; AUTH.admin = true; showApp(null); return true; }
 
   const res = await fetch(API('/auth/me'));
-  if (res.ok) { AUTH.user = await res.json(); showApp(AUTH.user); return true; }
+  if (res.ok) {
+    AUTH.user = await res.json();
+    AUTH.admin = isAdmin();
+    showApp(AUTH.user);
+    return true;
+  }
   showGate();
   return false;
+}
+
+// Reflect the role on admin-only controls (server enforcement is authoritative).
+function applyRoleVisibility() {
+  const admin = isAdmin();
+  document.querySelectorAll('[data-admin-only]').forEach(el => {
+    el.style.display = admin ? '' : 'none';
+  });
 }
 
 function showGate() {
@@ -1173,9 +1218,11 @@ function showApp(user) {
   const who = document.getElementById('whoami');
   const lo = document.getElementById('logoutBtn');
   if (user && AUTH.required) {
-    who.textContent = user.display_name || user.subject;
+    const role = user.role === 'admin' ? 'admin' : 'viewer';
+    who.textContent = (user.display_name || user.subject) + ' (' + role + ')';
     lo.style.display = '';
   } else { who.textContent = ''; lo.style.display = 'none'; }
+  applyRoleVisibility();
 }
 
 async function doLogin() {
@@ -1200,6 +1247,55 @@ async function doLogout() {
   AUTH.user = null;
   document.getElementById('rows').innerHTML = '';
   showGate();
+}
+
+// ---- API Tokens (admin) ----
+async function openTokens() {
+  if (!isAdmin()) return;
+  document.getElementById('tok_name').value = '';
+  const nn = document.getElementById('tok_new');
+  nn.style.display = 'none'; nn.textContent = '';
+  document.getElementById('tokensOverlay').classList.add('open');
+  await loadTokens();
+}
+function closeTokens() { document.getElementById('tokensOverlay').classList.remove('open'); }
+
+async function loadTokens() {
+  const list = document.getElementById('tok_list');
+  try {
+    const rows = await (await fetch(API('/tokens'))).json();
+    if (!Array.isArray(rows) || !rows.length) {
+      list.innerHTML = '<div class="muted small">No tokens yet.</div>'; return;
+    }
+    list.innerHTML = rows.map(t => `<div class="maint-row">
+      <span><b>${esc(t.name)}</b> · <span class="muted small">${esc(t.masked)}</span>
+        ${t.revoked ? '<span class="muted small">(revoked)</span>'
+                    : (t.last_used_at ? '<span class="muted small">· last used ' + fmt(t.last_used_at) + '</span>'
+                                      : '<span class="muted small">· never used</span>')}</span>
+      ${t.revoked ? '' : `<button class="danger tiny" onclick="revokeToken(${t.id})">Revoke</button>`}
+    </div>`).join('');
+  } catch (e) { list.innerHTML = '<div class="muted small">Failed to load tokens.</div>'; }
+}
+
+async function createToken() {
+  const name = document.getElementById('tok_name').value.trim();
+  if (!name) { flash('A token name is required.'); return; }
+  const res = await mutate(API('/tokens'), 'POST', { name });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) { flash(j.message || 'Create failed.'); return; }
+  const nn = document.getElementById('tok_new');
+  nn.style.display = 'block';
+  nn.innerHTML = 'New token (copy it now — it will not be shown again):<br><b>'
+    + esc(j.token) + '</b>';
+  document.getElementById('tok_name').value = '';
+  await loadTokens();
+}
+
+async function revokeToken(id) {
+  if (!confirm('Revoke this token? Clients using it will stop working.')) return;
+  const res = await mutate(API('/tokens/' + id + '/revoke'), 'POST');
+  flash(res.ok ? 'Token revoked.' : 'Revoke failed.');
+  await loadTokens();
 }
 
 async function init() {

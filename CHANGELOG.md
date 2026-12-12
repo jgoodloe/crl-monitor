@@ -9,6 +9,24 @@ with a `v` prefix (e.g. `v1.2.0`).
 ## [Unreleased]
 
 ### Added
+- **Read-only API tokens** (#71). Non-interactive clients can authenticate with a
+  bearer token (`Authorization: Bearer crlm_<id>_<secret>`) instead of a session.
+  A valid, non-revoked token grants **`GET`-only** access to the JSON API; any
+  mutating method is refused with HTTP 403. Admins create and revoke tokens from
+  the new **API Tokens** UI (and the admin-only `GET/POST /api/tokens`,
+  `POST /api/tokens/<id>/revoke` endpoints). The plaintext is shown exactly once
+  at creation; only an **argon2id** hash is stored, and listings never expose the
+  hash or plaintext. `last_used_at` is tracked per token.
+- **Viewer / admin roles (RBAC)** (#72). Accounts now have an **admin**
+  (full access) or **viewer** (read-only) role, enforced **server-side** — viewers
+  may read but every create/update/delete, enable/disable, settings change,
+  maintenance and history edit is refused with HTTP 403. OIDC group membership
+  maps to admin via the new `CRL_OIDC_ADMIN_GROUPS` (fail-closed: not in a listed
+  group ⇒ viewer; re-evaluated each login when configured). The break-glass admin
+  is always an admin, and existing accounts are backfilled to admin once on
+  upgrade to preserve current behavior. `/api/auth/me` now reports the role, and
+  the UI hides admin-only controls for viewers (server enforcement is
+  authoritative). Open mode is unchanged (the anonymous principal is a full admin).
 - **Native notification channels: email (SMTP) and a generic webhook** (#69).
   Beyond the Uptime Kuma heartbeat, the app can now send its own alerts on a
   monitor going **down** and **recovering**.

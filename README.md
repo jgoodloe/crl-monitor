@@ -218,8 +218,15 @@ username/password** fallback. Users are identified by the stable OIDC `sub` clai
 (never email); local passwords are hashed with **argon2id**; the app issues its
 own signed, `HttpOnly` session cookie (the browser never holds the IdP's tokens).
 
-There are no roles — **any authenticated user gets full access** — with an optional
-IdP-group allowlist to narrow who may sign in.
+Two **roles** are enforced server-side: **admin** (full access) and **viewer**
+(read-only — every `GET` works, but any state-changing request returns HTTP 403).
+OIDC group membership maps to admin via `CRL_OIDC_ADMIN_GROUPS` (fail-closed to
+viewer); an optional IdP-group allowlist narrows who may sign in at all.
+
+Non-interactive read-only clients can authenticate with a **bearer API token**
+(`Authorization: Bearer crlm_<id>_<secret>`) instead of a session — `GET`-only, so
+a token can never change anything. Admins mint and revoke tokens from the **API
+Tokens** button; the plaintext is shown once and only its argon2 hash is stored.
 
 **Fail-closed:** auth is off by default, and with no auth configured the app
 **refuses to start** unless `CRL_ALLOW_OPEN_MODE=true` is set (for an isolated,
