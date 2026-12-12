@@ -35,6 +35,15 @@ with a `v` prefix (e.g. `v1.2.0`).
     and revealed only via a CSRF-guarded admin endpoint; it is never logged in
     full.
   - A **Send test** button and endpoint exercise each configured channel.
+- **Per-check response-time history (latency trends)** (#75). A new
+  `GET /api/monitors/{id}/response-times?limit=N` endpoint returns a bounded
+  series of recent samples (`{timestamp, response_ms, status}`), ordered
+  oldest-first (chronological) so it plots left-to-right. It reuses the existing
+  `crl_snapshots` time series (which already records a `response_ms` per check),
+  so no new storage was added; checks that measured no download are omitted.
+  `limit` defaults to 100 and is clamped to `[1, 1000]`. The dashboard now draws
+  a small dependency-free inline-SVG latency sparkline in each monitor's
+  Download column.
 
 ### Fixed
 - **The scheduler no longer hot-loops on a bad monitor URL** (#18). A CRL or

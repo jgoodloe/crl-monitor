@@ -121,6 +121,13 @@ days (**Settings → Keep CRL data for**; `0` keeps them indefinitely) and are
 viewable per monitor via the **CRL Data** button or the
 `GET /api/monitors/<id>/crl-data` endpoint.
 
+The per-check **response time** stored in those snapshots also powers a latency
+trend: the dashboard draws a small inline-SVG sparkline of each monitor's recent
+response times (in the Download column), and the raw series is available via
+`GET /api/monitors/<id>/response-times` (oldest-first). This reuses the same
+`crl_snapshots` history — no separate storage — so it is bounded by the same
+retention window.
+
 ## Configuration (environment variables)
 
 | Variable | Default | Description |
@@ -440,6 +447,7 @@ All endpoints are under `<prefix>/api`:
 | POST | `/api/monitors/{id}/disable` | Disable the monitor (audited). |
 | GET | `/api/monitors/{id}/history?limit=N` | Status-change history (with `id` + `comment`). |
 | GET | `/api/monitors/{id}/crl-data?limit=N` | Captured CRL-metadata snapshots over time (newest first). |
+| GET | `/api/monitors/{id}/response-times?limit=N` | Recent per-check response-time samples (`{timestamp, response_ms, status}`), oldest-first; feeds the dashboard latency sparkline. |
 | GET | `/api/monitors/{id}/audit` | Enable/disable/create audit log. |
 | PUT | `/api/history/{id}` | Set/clear the comment on a status-change row. |
 | PUT | `/api/history/{id}/exclude` | Exclude/re-include that outage from uptime (`{"excluded": bool}`). |

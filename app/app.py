@@ -3079,6 +3079,30 @@ def monitor_crl_data(rid):
     return jsonify(out)
 
 
+@app.route("/api/monitors/<int:rid>/response-times", methods=["GET"])
+def monitor_response_times(rid):
+    """Per-check response-time (latency) history for a monitor.
+
+    Reuses the existing crl_snapshots time series (which already records a
+    response_ms per check); no separate storage is kept. Each sample is
+    {timestamp, response_ms, status}. Only checks that actually measured a
+    download are included (response_ms IS NOT NULL), so the series is a clean
+    latency trend. Samples are returned OLDEST-FIRST (chronological ascending)
+    so a sparkline can plot them left-to-right without reversing; the most
+    recent `limit` samples are selected before that chronological sort."""
+    db = get_db()
+    limit = _clamp_limit(request.args.get("limit"), 100, 1000)
+    rows = db.execute(
+        "SELECT timestamp, response_ms, status FROM ("
+        "  SELECT captured_at AS timestamp, response_ms, status FROM crl_snapshots "
+        "  WHERE monitor_id=? AND response_ms IS NOT NULL "
+        "  ORDER BY captured_at DESC LIMIT ?"
+        ") ORDER BY timestamp ASC",
+        (rid, limit),
+    ).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+
 # ---- Downtime comments ---- #
 @app.route("/api/history/<int:hid>", methods=["PUT"])
 def update_history_comment(hid):
