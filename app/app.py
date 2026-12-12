@@ -126,6 +126,18 @@ BOOTSTRAP_ADMIN_PASSWORD = os.environ.get("CRL_BOOTSTRAP_ADMIN_PASSWORD", "")
 # Explicit opt-in to run with NO authentication (anyone who can reach the port
 # has full access). Only safe on an isolated/single-user box.
 ALLOW_OPEN_MODE = _env_bool("CRL_ALLOW_OPEN_MODE", False)
+# Allow unauthenticated scrapes of the read-only Prometheus /metrics endpoint.
+# Fail-closed default (false): when auth is active /metrics needs a session like
+# any other route. Set true so a Prometheus server (which cannot log in) can
+# scrape it anonymously — do this only when the endpoint is reachable solely by
+# trusted collectors. In open mode every route is already anonymous, so this
+# flag has no additional effect there.
+METRICS_PUBLIC = _env_bool("CRL_METRICS_PUBLIC", False)
+# Path of the metrics endpoint (after any URL_PREFIX is stripped by the
+# dispatcher), referenced by the auth gate below.
+_METRICS_PATH = "/metrics"
+# Prometheus text exposition format, version 0.0.4.
+_METRICS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 # OIDC (authentik or any standard issuer). All three of issuer/client_id/
 # client_secret must be set to enable the SSO button.
 OIDC_ISSUER = os.environ.get("CRL_OIDC_ISSUER", "").strip()
@@ -2208,6 +2220,14 @@ def _require_login():
         return None
     if _current_user() is not None:
         return None
+    # /metrics is fail-closed when auth is active: an anonymous scrape is only
+    # allowed with the explicit CRL_METRICS_PUBLIC opt-in (Prometheus can't log
+    # in). Without it, treat an unauthenticated scrape like any other API call.
+    if path == _METRICS_PATH:
+        if METRICS_PUBLIC:
+            return None
+        return Response("Authentication required\n", status=401,
+                        mimetype="text/plain")
     if path.startswith("/api/"):
         return jsonify({"message": "Authentication required"}), 401
     return None
@@ -2406,6 +2426,96 @@ def api_status():
     except Exception as e:
         log.error("[Health] database check failed: %s", e)
         return jsonify({"status": "error", "database": "unavailable", "version": __version__}), 500
+
+
+# ---- Prometheus metrics ---- #
+def _metric_escape(value):
+    """Escape a Prometheus label value: backslash, double-quote, and newline
+    are the only characters the text format reserves inside a value."""
+    return (str(value).replace("\\", "\\\\")
+                      .replace('"', '\\"')
+                      .replace("\n", "\\n"))
+
+
+def _render_metrics(db):
+    """Render the Prometheus text-format exposition (version 0.0.4) straight
+    from the database. Pure read: it never triggers a check and never emits a
+    secret (only the numeric id and the operator-chosen alias become labels)."""
+    now = datetime.now(timezone.utc)
+    monitors = db.execute(
+        "SELECT id, cert_alias, status, last_run, next_update, response_ms, "
+        "consecutive_failures FROM monitors ORDER BY id"
+    ).fetchall()
+    # Revoked count from each monitor's most recent snapshot (newest row has the
+    # highest id). One grouped query rather than one per monitor.
+    revoked = {}
+    for r in db.execute(
+        "SELECT monitor_id, revoked_count FROM crl_snapshots "
+        "WHERE id IN (SELECT MAX(id) FROM crl_snapshots GROUP BY monitor_id)"
+    ).fetchall():
+        revoked[r["monitor_id"]] = r["revoked_count"]
+
+    up, age, resp_ms, revoked_series, next_update, failures = ([] for _ in range(6))
+    for mon in monitors:
+        labels = 'id="%s",alias="%s"' % (mon["id"], _metric_escape(mon["cert_alias"]))
+        up.append((labels, 1 if mon["status"] == "Valid" else 0))
+        failures.append((labels, int(mon["consecutive_failures"] or 0)))
+        if mon["response_ms"] is not None:
+            resp_ms.append((labels, int(mon["response_ms"])))
+        rc = revoked.get(mon["id"])
+        if rc is not None:
+            revoked_series.append((labels, int(rc)))
+        lr = _parse_ts(mon["last_run"])
+        if lr is not None:
+            age.append((labels, int((now - lr).total_seconds())))
+        nu = _parse_ts(mon["next_update"])
+        if nu is not None:
+            next_update.append((labels, int((nu - now).total_seconds())))
+
+    families = [
+        ("crl_monitor_build_info",
+         "Build information (always 1); the version is carried as a label.",
+         [('version="%s"' % _metric_escape(__version__), 1)]),
+        ("crl_monitor_scrape_monitors_total",
+         "Number of monitors included in this scrape.",
+         [("", len(monitors))]),
+        ("crl_monitor_up",
+         "1 if the monitor's last check status was Valid, else 0.", up),
+        ("crl_monitor_last_check_age_seconds",
+         "Seconds since the monitor was last checked.", age),
+        ("crl_monitor_response_time_ms",
+         "CRL download time in milliseconds observed on the last check.", resp_ms),
+        ("crl_monitor_revoked_certificates",
+         "Revoked entries in the monitor's latest captured CRL snapshot.",
+         revoked_series),
+        ("crl_monitor_next_update_seconds",
+         "Seconds until the current CRL's nextUpdate (negative once overdue).",
+         next_update),
+        ("crl_monitor_consecutive_failures",
+         "Current consecutive-failure streak for the monitor.", failures),
+    ]
+
+    lines = []
+    for name, help_text, series in families:
+        lines.append("# HELP %s %s" % (name, help_text))
+        lines.append("# TYPE %s gauge" % name)
+        for label_str, value in series:
+            braces = "{%s}" % label_str if label_str else ""
+            lines.append("%s%s %s" % (name, braces, value))
+    return "\n".join(lines) + "\n"
+
+
+@app.route("/metrics")
+def metrics():
+    """Read-only Prometheus/OpenMetrics exposition (text format 0.0.4).
+
+    Values are read from the database (monitors + latest crl_snapshots); this
+    endpoint never triggers a check and never emits secrets. Auth follows the
+    global policy in `_require_login`: when auth is active a session is required
+    unless CRL_METRICS_PUBLIC=true. In open mode it is anonymous like the rest
+    of the app."""
+    return Response(_render_metrics(get_db()),
+                    content_type=_METRICS_CONTENT_TYPE)
 
 
 # ---- Monitors CRUD ---- #
