@@ -211,6 +211,15 @@ of how access control is handled.
 - **Direct exposure.** `docker-compose.yml` binds to `127.0.0.1`. If you expose
   the container directly, set `TRUSTED_PROXY_HOPS=0` so clients can't spoof
   `X-Forwarded-*` headers.
+- **HTTP security headers.** Every response carries a set of defence-in-depth
+  headers: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, a
+  restrictive `Permissions-Policy`, and a locked-down `Content-Security-Policy`
+  (`default-src 'self'`, `frame-ancestors 'none'`, `object-src 'none'`,
+  `base-uri 'none'`). The CSP keeps `'unsafe-inline'` for scripts/styles because
+  the UI uses inline handlers, so it hardens framing and resource injection
+  rather than inline-script XSS. `Strict-Transport-Security` is sent only when
+  `CRL_SESSION_COOKIE_SECURE` is true (i.e. you're serving over HTTPS).
 
 ## Authentication
 

@@ -2524,6 +2524,61 @@ if auth_active() and not SESSION_SECRET:
     log.warning("[Auth] CRL_SESSION_SECRET is not set; using an ephemeral key "
                 "(sessions won't survive a restart). Set it in production.")
 
+# --------------------------------------------------------------------------- #
+# HTTP security headers
+# --------------------------------------------------------------------------- #
+# Defence-in-depth headers set on every response. The Content-Security-Policy
+# is a locked-down baseline rather than a strict nonce policy: the UI is a
+# single-page template that relies on inline <script>/<style> blocks and inline
+# event-handler attributes (onclick=...), so 'unsafe-inline' is required for
+# script-src/style-src to avoid breaking the interface. Everything else is
+# constrained — no external origins, no framing, no plugins, no <base> hijack —
+# which still buys the high-value protections (clickjacking, resource
+# injection, MIME sniffing). Tightening script-src to nonces would require
+# removing the inline handlers first (future work).
+_CSP = "; ".join([
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    "font-src 'self'",
+    "connect-src 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
+    "object-src 'none'",
+])
+_PERMISSIONS_POLICY = ", ".join([
+    "geolocation=()",
+    "camera=()",
+    "microphone=()",
+    "payment=()",
+    "usb=()",
+    "interest-cohort=()",
+])
+
+
+@app.after_request
+def _set_security_headers(resp):
+    # setdefault so a route that deliberately sets its own value wins.
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    resp.headers.setdefault("Content-Security-Policy", _CSP)
+    resp.headers.setdefault("Permissions-Policy", _PERMISSIONS_POLICY)
+    resp.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+    # HSTS only makes sense when the app is served over HTTPS. Gate it on the
+    # same flag that marks the session cookie Secure so we never advertise HSTS
+    # on a plain-HTTP deployment (which would wedge clients onto a port that
+    # isn't serving TLS).
+    if SESSION_COOKIE_SECURE:
+        resp.headers.setdefault(
+            "Strict-Transport-Security",
+            "max-age=31536000; includeSubDomains",
+        )
+    return resp
+
+
 _pwd_context = CryptContext(schemes=["argon2"], deprecated="auto")
 
 # OIDC client (authlib). Registered only when OIDC is configured; the provider
