@@ -81,6 +81,9 @@
   .crl-row:last-child { border-bottom:0; }
   .crl-row .when { flex:0 0 auto; white-space:nowrap; }
   .small { font-size: 12px; }
+  .spark { margin-top: 3px; min-height: 20px; }
+  .spark svg { display: block; color: var(--accent); }
+  .spark .muted { font-size: 11px; }
   .settings-row { display:flex; align-items:center; gap:10px; padding:8px 0; }
   .settings-row input { width:auto; }
   code { background: var(--bg); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
@@ -139,7 +142,8 @@
     <span class="muted small" id="whoami"></span>
     <button class="secondary" onclick="openReports()">Reports</button>
     <button class="secondary" onclick="openSettings()">Settings</button>
-    <button onclick="openForm()">+ Add monitor</button>
+    <button class="secondary" data-admin-only onclick="openTokens()">API Tokens</button>
+    <button data-admin-only onclick="openForm()">+ Add monitor</button>
     <button class="secondary" id="logoutBtn" style="display:none" onclick="doLogout()">Logout</button>
   </div>
 </header>
@@ -338,9 +342,95 @@
       US-government CAs publish CRLs of tens of MiB).
     </div>
     <input type="number" id="s_maxcrl" min="1" step="1" placeholder="16">
+    <label style="margin-top:16px">Backup &amp; restore (admin)</label>
+    <div class="muted small" style="margin-bottom:6px">
+      Export every monitor's configuration as a portable JSON file, or import
+      one to add/update monitors (matched by alias). Secrets — Uptime Kuma push
+      URLs and credentials — are never exported and must be re-entered after an
+      import.
+    </div>
+    <div class="settings-row" style="gap:8px">
+      <button class="secondary" type="button" onclick="exportConfig()">Export configuration</button>
+      <button class="secondary" type="button" onclick="document.getElementById('importFile').click()">Import configuration</button>
+      <input type="file" id="importFile" accept="application/json,.json" style="display:none" onchange="importConfig(this)">
+    </div>
+    <div id="importResult" class="muted small" style="margin-top:6px; white-space:pre-wrap"></div>
+
+    <h3 style="margin:22px 0 4px">Notifications</h3>
+    <div class="muted small" style="margin-bottom:6px">
+      Native alerts fire only on status <em>transitions</em>, after the failure
+      threshold below, with a recovery alert, and are suppressed during
+      maintenance windows. SMTP username/password are set via environment
+      variables only (never stored here).
+    </div>
+    <label style="margin-top:8px">Alert after N consecutive failing checks</label>
+    <div class="muted small" style="margin-bottom:6px">
+      Flap suppression: a “down” alert fires only once the failing streak
+      reaches this count. 1 alerts on the first failure.
+    </div>
+    <input type="number" id="s_alertthresh" min="1" step="1" placeholder="2">
+
+    <div class="settings-row" style="margin-top:10px">
+      <input type="checkbox" id="s_email_en"><label for="s_email_en" style="margin:0">Enable email (SMTP) alerts</label>
+    </div>
+    <label style="margin-top:8px">SMTP host</label>
+    <input type="text" id="s_smtp_host" placeholder="smtp.example.com" autocomplete="off">
+    <label style="margin-top:8px">SMTP port</label>
+    <input type="number" id="s_smtp_port" min="1" step="1" placeholder="587">
+    <label style="margin-top:8px">Transport security</label>
+    <select id="s_smtp_sec">
+      <option value="starttls">STARTTLS (587)</option>
+      <option value="smtps">Implicit TLS / SMTPS (465)</option>
+      <option value="none">None (plain, not recommended)</option>
+    </select>
+    <label style="margin-top:8px">From address</label>
+    <input type="text" id="s_smtp_from" placeholder="crl-monitor@example.com" autocomplete="off">
+    <label style="margin-top:8px">To addresses (comma-separated)</label>
+    <input type="text" id="s_smtp_to" placeholder="ops@example.com, oncall@example.com" autocomplete="off">
+    <label style="margin-top:8px">SMTP timeout (seconds)</label>
+    <input type="number" id="s_smtp_timeout" min="1" step="1" placeholder="10">
+    <div class="muted small" id="s_smtp_auth_hint" style="margin-top:6px"></div>
+
+    <div class="settings-row" style="margin-top:14px">
+      <input type="checkbox" id="s_wh_en"><label for="s_wh_en" style="margin:0">Enable webhook alerts</label>
+    </div>
+    <label style="margin-top:8px">Webhook URL (POST JSON)</label>
+    <div class="muted small" style="margin-bottom:6px">
+      May contain a token, so it is shown masked. Edit it to replace; leave the
+      mask untouched to keep the stored value.
+    </div>
+    <input type="text" id="s_wh_url" placeholder="https://hooks.example.com/…" autocomplete="off">
+    <button class="secondary" type="button" onclick="revealWebhookUrl()" style="margin-top:6px">Reveal / edit URL</button>
+
+    <div style="margin-top:14px">
+      <button class="secondary" type="button" onclick="sendTestNotifications()">Send test</button>
+      <span id="s_test_result" class="muted small" style="margin-left:8px"></span>
+    </div>
+
     <div class="modal-actions">
       <button class="secondary" onclick="closeSettings()">Cancel</button>
-      <button onclick="saveSettings()">Save</button>
+      <button data-admin-only onclick="saveSettings()">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- API Tokens modal (admin only) -->
+<div class="overlay" id="tokensOverlay">
+  <div class="modal wide">
+    <h2>API Tokens</h2>
+    <p class="muted small">Read-only bearer tokens for the JSON API. A token grants
+      <b>GET-only</b> access; it can never change anything. The secret is shown
+      <b>once</b> at creation and only its hash is stored — copy it now, it can't be
+      recovered.</p>
+    <div class="rep-controls" style="margin-top:8px">
+      <div style="flex:1;min-width:160px"><label style="margin:0 0 4px">Name</label>
+        <input type="text" id="tok_name" placeholder="e.g. grafana-scraper" maxlength="100"></div>
+      <div><button onclick="createToken()">Create token</button></div>
+    </div>
+    <div id="tok_new" class="errors" style="display:none; word-break:break-all"></div>
+    <div id="tok_list" style="margin-top:12px"></div>
+    <div class="modal-actions">
+      <button class="secondary" onclick="closeTokens()">Close</button>
     </div>
   </div>
 </div>
@@ -537,30 +627,72 @@ async function load() {
     document.getElementById('empty').style.display = data.length ? 'none' : 'block';
     document.getElementById('table').style.display = data.length ? 'table' : 'none';
     rows.innerHTML = '';
+    const admin = isAdmin();
     for (const r of data) {
       const tr = document.createElement('tr');
       tr.innerHTML = `
         <td><b>${esc(r.cert_alias)}</b>${r.enabled ? '' : ' <span class="muted small">(disabled)</span>'}</td>
         <td><span class="badge ${r.status}">${r.status}</span></td>
         <td class="muted small">${esc(r.last_message || '')}${testPills(r.last_checks)}${kumaRowTag(r)}</td>
-        <td class="small">${r.response_ms != null ? r.response_ms + ' ms' : '—'}</td>
+        <td class="small">${r.response_ms != null ? r.response_ms + ' ms' : '—'}<div class="spark" id="spark_${r.id}"></div></td>
         <td class="small">${fmt(r.next_update)}</td>
         <td class="small">${fmt(r.last_run)}</td>
         <td class="small">${r.frequency_min}m</td>
         <td><div class="actions">
-          <button class="secondary tiny" onclick="checkNow(${r.id})">Check</button>
-          <button class="secondary tiny" onclick="toggleEnabled(${r.id}, ${r.enabled ? 'true' : 'false'})">${r.enabled ? 'Disable' : 'Enable'}</button>
+          ${admin ? `<button class="secondary tiny" onclick="checkNow(${r.id})">Check</button>
+          <button class="secondary tiny" onclick="toggleEnabled(${r.id}, ${r.enabled ? 'true' : 'false'})">${r.enabled ? 'Disable' : 'Enable'}</button>` : ''}
           <button class="secondary tiny" onclick="showHist(${r.id})">History</button>
           <button class="secondary tiny" onclick="showCrlData(${r.id})">CRL Data</button>
-          <button class="secondary tiny" onclick="editRow(${r.id})">Edit</button>
+          ${admin ? `<button class="secondary tiny" onclick="editRow(${r.id})">Edit</button>
           <button class="secondary tiny" onclick="cloneRow(${r.id})">Clone</button>
-          <button class="danger tiny" onclick="delRow(${r.id})">Del</button>
+          <button class="danger tiny" onclick="delRow(${r.id})">Del</button>` : ''}
         </div></td>`;
       rows.appendChild(tr);
     }
+    // Fill in the latency sparklines without blocking the initial table render.
+    loadSparklines(data);
   } catch (e) { flash('Failed to load: ' + e.message); }
 }
 function esc(s) { return (s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+// Fetch each monitor's recent response-time series and draw a tiny inline-SVG
+// sparkline. Dependency-free; failures are non-fatal (the cell just stays blank).
+async function loadSparklines(monitors) {
+  for (const r of monitors) {
+    try {
+      const res = await fetch(API('/monitors/' + r.id + '/response-times?limit=50'));
+      if (!res.ok) continue;
+      const series = await res.json();
+      const el = document.getElementById('spark_' + r.id);
+      if (el) el.innerHTML = sparklineSVG(series);
+    } catch (e) { /* non-fatal: leave the sparkline empty */ }
+  }
+}
+
+// Build an inline SVG polyline from a response-time series (oldest-first, as the
+// API returns it). Returns '' when there is too little data to draw a trend.
+function sparklineSVG(series) {
+  const pts = (series || []).map(s => s.response_ms).filter(v => v != null);
+  if (pts.length < 2) return '';
+  const W = 90, H = 20, pad = 2;
+  const min = Math.min(...pts), max = Math.max(...pts), span = (max - min) || 1;
+  const n = pts.length;
+  const xy = i => {
+    const x = pad + (i * (W - 2 * pad)) / (n - 1);
+    const y = H - pad - ((pts[i] - min) / span) * (H - 2 * pad);
+    return [x, y];
+  };
+  const coords = pts.map((_, i) => xy(i).map(v => v.toFixed(1)).join(',')).join(' ');
+  const [lx, ly] = xy(n - 1);
+  const last = pts[n - 1];
+  const title = `Recent response times (${n} checks): min ${min} ms, max ${max} ms, latest ${last} ms`;
+  return `<svg class="sparkline" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" `
+    + `preserveAspectRatio="none" role="img" aria-label="${esc(title)}">`
+    + `<title>${esc(title)}</title>`
+    + `<polyline fill="none" stroke="currentColor" stroke-width="1" `
+    + `stroke-linejoin="round" stroke-linecap="round" points="${coords}"/>`
+    + `<circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="1.8" fill="currentColor"/></svg>`;
+}
 
 function testPills(checks) {
   // Honor the global "show the tests that were run" toggle (show_test_pills).
@@ -682,14 +814,16 @@ function kumaLabel(s) {
   return ({ ok: 'Uptime Kuma: pushed ✓',
             blocked: 'Uptime Kuma: blocked by egress policy',
             error: 'Uptime Kuma: network error',
-            failed: 'Uptime Kuma: not acknowledged' })[s] || '';
+            failed: 'Uptime Kuma: not acknowledged',
+            maint: 'Uptime Kuma: suppressed (maintenance window)' })[s] || '';
 }
 // Persistent per-row indicator of the last Uptime Kuma push (only when a URL
 // is configured, i.e. last_kuma_push is set).
 function kumaRowTag(r) {
   if (!r.last_kuma_push) return '';
-  const color = r.last_kuma_push === 'ok' ? 'var(--good)' : 'var(--warn)';
-  return `<div class="small" style="margin-top:4px;color:${color}">${esc(kumaLabel(r.last_kuma_push))}</div>`;
+  const s = r.last_kuma_push;
+  const color = s === 'ok' ? 'var(--good)' : (s === 'maint' ? 'var(--muted)' : 'var(--warn)');
+  return `<div class="small" style="margin-top:4px;color:${color}">${esc(kumaLabel(s))}</div>`;
 }
 
 async function checkNow(id) {
@@ -774,9 +908,46 @@ async function openSettings() {
     (s.crl_data_retention_days == null ? '' : s.crl_data_retention_days);
   const maxBytes = parseInt(s.max_crl_bytes) || (16 * 1024 * 1024);
   document.getElementById('s_maxcrl').value = Math.round(maxBytes / (1024 * 1024));
+  // Notifications.
+  document.getElementById('s_alertthresh').value =
+    (s.alert_failure_threshold == null ? '' : s.alert_failure_threshold);
+  document.getElementById('s_email_en').checked = !!s.notify_email_enabled;
+  document.getElementById('s_smtp_host').value = s.notify_smtp_host || '';
+  document.getElementById('s_smtp_port').value =
+    (s.notify_smtp_port == null ? '' : s.notify_smtp_port);
+  document.getElementById('s_smtp_sec').value =
+    (['starttls', 'smtps', 'none'].includes(s.notify_smtp_security) ? s.notify_smtp_security : 'starttls');
+  document.getElementById('s_smtp_from').value = s.notify_smtp_from || '';
+  document.getElementById('s_smtp_to').value = s.notify_smtp_to || '';
+  document.getElementById('s_smtp_timeout').value =
+    (s.notify_smtp_timeout == null ? '' : s.notify_smtp_timeout);
+  document.getElementById('s_smtp_auth_hint').textContent = s.notify_smtp_auth_set
+    ? 'SMTP auth: username/password configured via environment.'
+    : 'SMTP auth: none configured (set CRL_SMTP_USERNAME / CRL_SMTP_PASSWORD in the environment to enable login).';
+  document.getElementById('s_wh_en').checked = !!s.notify_webhook_enabled;
+  // Shown masked; only replaced if the operator reveals + edits it.
+  document.getElementById('s_wh_url').value = s.notify_webhook_url_set ? (s.notify_webhook_url || '') : '';
+  document.getElementById('s_test_result').textContent = '';
   document.getElementById('settingsOverlay').classList.add('open');
 }
 function closeSettings() { document.getElementById('settingsOverlay').classList.remove('open'); }
+// Fetch the full (token-bearing) webhook URL from the CSRF-guarded endpoint so
+// the operator can edit it. Until then only the mask is shown.
+async function revealWebhookUrl() {
+  const res = await mutate(API('/settings/notify-webhook-url'), 'POST');
+  if (!res.ok) { flash('Could not reveal webhook URL.'); return; }
+  const j = await res.json();
+  document.getElementById('s_wh_url').value = j.notify_webhook_url || '';
+}
+async function sendTestNotifications() {
+  const el = document.getElementById('s_test_result');
+  el.textContent = 'Sending…';
+  const res = await mutate(API('/notifications/test'), 'POST');
+  if (!res.ok) { el.textContent = 'Test failed to run.'; return; }
+  const j = await res.json();
+  const fmt = (v) => (v == null ? 'not configured' : v);
+  el.textContent = `email: ${fmt(j.results.email)} · webhook: ${fmt(j.results.webhook)}`;
+}
 async function saveSettings() {
   await mutate(API('/settings'), 'PUT', {
     debug_logging: document.getElementById('s_debug').checked,
@@ -804,10 +975,80 @@ async function saveSettings() {
       return (isNaN(v) || v < 0) ? 90 : v;
     })(),
     max_crl_bytes: (parseInt(document.getElementById('s_maxcrl').value) || 16) * 1024 * 1024,
+    alert_failure_threshold: (() => {
+      const v = parseInt(document.getElementById('s_alertthresh').value);
+      return (isNaN(v) || v < 1) ? 2 : v;
+    })(),
+    notify_email_enabled: document.getElementById('s_email_en').checked,
+    notify_smtp_host: document.getElementById('s_smtp_host').value.trim(),
+    notify_smtp_port: parseInt(document.getElementById('s_smtp_port').value) || 587,
+    notify_smtp_security: document.getElementById('s_smtp_sec').value || 'starttls',
+    notify_smtp_from: document.getElementById('s_smtp_from').value.trim(),
+    notify_smtp_to: document.getElementById('s_smtp_to').value.trim(),
+    notify_smtp_timeout: parseInt(document.getElementById('s_smtp_timeout').value) || 10,
+    notify_webhook_enabled: document.getElementById('s_wh_en').checked,
+    // Sent verbatim; the server ignores it if it still carries the mask (•),
+    // preserving the stored URL when the operator didn't reveal/edit it.
+    notify_webhook_url: document.getElementById('s_wh_url').value,
   });
   globalDefaultTests = selectedTests('s_tests_box');
   showTestPills = document.getElementById('s_pills').checked;
   closeSettings(); flash('Settings saved.'); load();
+}
+
+// ---- Config import / export (admin-only) ----
+async function exportConfig() {
+  // Fetch through the session (cookies) rather than navigating, so we surface
+  // auth/permission errors instead of downloading an error page.
+  try {
+    const res = await fetch(API('/monitors/export'));
+    if (!res.ok) {
+      const j = await res.json().catch(() => ({}));
+      flash((j && j.message) || ('Export failed (' + res.status + ').'));
+      return;
+    }
+    const blob = await res.blob();
+    const cd = res.headers.get('Content-Disposition') || '';
+    const m = /filename="?([^"]+)"?/.exec(cd);
+    const name = (m && m[1]) || 'crl-monitor-config.json';
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+    flash('Configuration exported.');
+  } catch (e) { flash('Export failed: ' + e.message); }
+}
+
+async function importConfig(input) {
+  const out = document.getElementById('importResult');
+  const file = input.files && input.files[0];
+  input.value = '';                        // allow re-importing the same file
+  if (!file) return;
+  out.textContent = 'Importing…';
+  let parsed;
+  try {
+    parsed = JSON.parse(await file.text());
+  } catch (e) {
+    out.textContent = 'Could not parse that file as JSON.';
+    return;
+  }
+  try {
+    const res = await mutate(API('/monitors/import'), 'POST', parsed);
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      out.textContent = (j && j.message) || ('Import failed (' + res.status + ').');
+      return;
+    }
+    out.textContent = `Imported: ${j.created} created, ${j.updated} updated, ${j.failed} failed.`;
+    if (j.failed && Array.isArray(j.results)) {
+      const bad = j.results.filter(r => r.status === 'failed')
+        .map(r => `#${r.index + 1} ${r.alias || '(no alias)'}: ${r.reason}`);
+      if (bad.length) out.textContent += '\n' + bad.join('\n');
+    }
+    flash('Configuration imported.');
+    load();
+  } catch (e) { out.textContent = 'Import failed: ' + e.message; }
 }
 
 // ---- Reports ----
@@ -895,11 +1136,11 @@ function downtimeRow(d, showMonitor) {
     <span class="small">${fmt(d.start)}</span>
     <span class="small">${fmtDur(d.duration_s)}</span>
     <span><span class="badge ${d.status}">${d.status}</span> ${mon}${esc(d.reason || '')}${tag}${uex}
-      <div class="dt-comment">
+      ${isAdmin() ? `<div class="dt-comment">
         <input type="text" id="cmt_${d.hist_id}" placeholder="Add a comment…" value="${esc(d.comment || '')}">
         <button class="secondary tiny" onclick="saveComment(${d.hist_id})">Save</button>
         <button class="secondary tiny" onclick="toggleOutage(${d.hist_id}, ${d.user_excluded ? 'true' : 'false'})">${btn}</button>
-      </div>
+      </div>` : (d.comment ? `<div class="dt-comment muted small">${esc(d.comment)}</div>` : '')}
     </span></div>`;
 }
 
@@ -949,19 +1190,20 @@ async function renderMaint() {
   const rows = await (await fetch(API('/maintenance'))).json();
   const monOpts = '<option value="">All monitors</option>'
     + repMonitors.map(m => `<option value="${m.id}">${esc(m.cert_alias)}</option>`).join('');
-  const add = `<div class="uptime-card"><b>Add maintenance window</b>
+  const admin = isAdmin();
+  const add = admin ? `<div class="uptime-card"><b>Add maintenance window</b>
     <div class="rep-controls" style="margin-top:8px">
       <div><label style="margin:0 0 4px">Monitor</label><select id="mw_mon">${monOpts}</select></div>
       <div><label style="margin:0 0 4px">Start</label><input type="datetime-local" id="mw_start"></div>
       <div><label style="margin:0 0 4px">End</label><input type="datetime-local" id="mw_end"></div>
       <div style="flex:1;min-width:140px"><label style="margin:0 0 4px">Comment</label><input type="text" id="mw_comment" placeholder="reason"></div>
       <div><button onclick="addMaint()">Add</button></div>
-    </div></div>`;
+    </div></div>` : '';
   const list = rows.length ? rows.map(w => {
     const who = w.monitor_id == null ? 'All monitors'
       : ((repMonitors.find(m => m.id === w.monitor_id) || {}).cert_alias || ('#' + w.monitor_id));
     return `<div class="maint-row"><span><b>${esc(who)}</b> · ${fmt(w.start_ts)} → ${fmt(w.end_ts)}${w.comment ? ' · ' + esc(w.comment) : ''}</span>
-      <button class="danger tiny" onclick="delMaint(${w.id})">Delete</button></div>`;
+      ${admin ? `<button class="danger tiny" onclick="delMaint(${w.id})">Delete</button>` : ''}</div>`;
   }).join('') : '<div class="muted small" style="margin-top:8px">No maintenance windows defined.</div>';
   body.innerHTML = add + list;
 }
@@ -992,7 +1234,15 @@ document.querySelectorAll('.overlay').forEach(o =>
   }));
 
 // ---- Authentication ----
-let AUTH = { required: false, oidc: false, user: null };
+let AUTH = { required: false, oidc: false, user: null, admin: true };
+
+// True when the signed-in principal may change state. Open mode (no auth) and
+// any admin user are full admins; viewers are read-only. The server enforces
+// this authoritatively — this only hides controls that would 403 anyway.
+function isAdmin() {
+  if (!AUTH.required) return true;
+  return !!(AUTH.user && AUTH.user.role === 'admin');
+}
 
 async function checkAuth() {
   try {
@@ -1004,12 +1254,25 @@ async function checkAuth() {
     if (cfg.oidc_login_url) document.getElementById('ssoLink').href = cfg.oidc_login_url;
   } catch (e) { AUTH.required = true; }   // fail closed: show the gate
 
-  if (!AUTH.required) { showApp(null); return true; }
+  if (!AUTH.required) { AUTH.user = null; AUTH.admin = true; showApp(null); return true; }
 
   const res = await fetch(API('/auth/me'));
-  if (res.ok) { AUTH.user = await res.json(); showApp(AUTH.user); return true; }
+  if (res.ok) {
+    AUTH.user = await res.json();
+    AUTH.admin = isAdmin();
+    showApp(AUTH.user);
+    return true;
+  }
   showGate();
   return false;
+}
+
+// Reflect the role on admin-only controls (server enforcement is authoritative).
+function applyRoleVisibility() {
+  const admin = isAdmin();
+  document.querySelectorAll('[data-admin-only]').forEach(el => {
+    el.style.display = admin ? '' : 'none';
+  });
 }
 
 function showGate() {
@@ -1025,9 +1288,11 @@ function showApp(user) {
   const who = document.getElementById('whoami');
   const lo = document.getElementById('logoutBtn');
   if (user && AUTH.required) {
-    who.textContent = user.display_name || user.subject;
+    const role = user.role === 'admin' ? 'admin' : 'viewer';
+    who.textContent = (user.display_name || user.subject) + ' (' + role + ')';
     lo.style.display = '';
   } else { who.textContent = ''; lo.style.display = 'none'; }
+  applyRoleVisibility();
 }
 
 async function doLogin() {
@@ -1052,6 +1317,55 @@ async function doLogout() {
   AUTH.user = null;
   document.getElementById('rows').innerHTML = '';
   showGate();
+}
+
+// ---- API Tokens (admin) ----
+async function openTokens() {
+  if (!isAdmin()) return;
+  document.getElementById('tok_name').value = '';
+  const nn = document.getElementById('tok_new');
+  nn.style.display = 'none'; nn.textContent = '';
+  document.getElementById('tokensOverlay').classList.add('open');
+  await loadTokens();
+}
+function closeTokens() { document.getElementById('tokensOverlay').classList.remove('open'); }
+
+async function loadTokens() {
+  const list = document.getElementById('tok_list');
+  try {
+    const rows = await (await fetch(API('/tokens'))).json();
+    if (!Array.isArray(rows) || !rows.length) {
+      list.innerHTML = '<div class="muted small">No tokens yet.</div>'; return;
+    }
+    list.innerHTML = rows.map(t => `<div class="maint-row">
+      <span><b>${esc(t.name)}</b> · <span class="muted small">${esc(t.masked)}</span>
+        ${t.revoked ? '<span class="muted small">(revoked)</span>'
+                    : (t.last_used_at ? '<span class="muted small">· last used ' + fmt(t.last_used_at) + '</span>'
+                                      : '<span class="muted small">· never used</span>')}</span>
+      ${t.revoked ? '' : `<button class="danger tiny" onclick="revokeToken(${t.id})">Revoke</button>`}
+    </div>`).join('');
+  } catch (e) { list.innerHTML = '<div class="muted small">Failed to load tokens.</div>'; }
+}
+
+async function createToken() {
+  const name = document.getElementById('tok_name').value.trim();
+  if (!name) { flash('A token name is required.'); return; }
+  const res = await mutate(API('/tokens'), 'POST', { name });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) { flash(j.message || 'Create failed.'); return; }
+  const nn = document.getElementById('tok_new');
+  nn.style.display = 'block';
+  nn.innerHTML = 'New token (copy it now — it will not be shown again):<br><b>'
+    + esc(j.token) + '</b>';
+  document.getElementById('tok_name').value = '';
+  await loadTokens();
+}
+
+async function revokeToken(id) {
+  if (!confirm('Revoke this token? Clients using it will stop working.')) return;
+  const res = await mutate(API('/tokens/' + id + '/revoke'), 'POST');
+  flash(res.ok ? 'Token revoked.' : 'Revoke failed.');
+  await loadTokens();
 }
 
 async function init() {
