@@ -337,6 +337,19 @@
       US-government CAs publish CRLs of tens of MiB).
     </div>
     <input type="number" id="s_maxcrl" min="1" step="1" placeholder="16">
+    <label style="margin-top:16px">Backup &amp; restore (admin)</label>
+    <div class="muted small" style="margin-bottom:6px">
+      Export every monitor's configuration as a portable JSON file, or import
+      one to add/update monitors (matched by alias). Secrets — Uptime Kuma push
+      URLs and credentials — are never exported and must be re-entered after an
+      import.
+    </div>
+    <div class="settings-row" style="gap:8px">
+      <button class="secondary" type="button" onclick="exportConfig()">Export configuration</button>
+      <button class="secondary" type="button" onclick="document.getElementById('importFile').click()">Import configuration</button>
+      <input type="file" id="importFile" accept="application/json,.json" style="display:none" onchange="importConfig(this)">
+    </div>
+    <div id="importResult" class="muted small" style="margin-top:6px; white-space:pre-wrap"></div>
     <div class="modal-actions">
       <button class="secondary" onclick="closeSettings()">Cancel</button>
       <button onclick="saveSettings()">Save</button>
@@ -806,6 +819,61 @@ async function saveSettings() {
   globalDefaultTests = selectedTests('s_tests_box');
   showTestPills = document.getElementById('s_pills').checked;
   closeSettings(); flash('Settings saved.'); load();
+}
+
+// ---- Config import / export (admin-only) ----
+async function exportConfig() {
+  // Fetch through the session (cookies) rather than navigating, so we surface
+  // auth/permission errors instead of downloading an error page.
+  try {
+    const res = await fetch(API('/monitors/export'));
+    if (!res.ok) {
+      const j = await res.json().catch(() => ({}));
+      flash((j && j.message) || ('Export failed (' + res.status + ').'));
+      return;
+    }
+    const blob = await res.blob();
+    const cd = res.headers.get('Content-Disposition') || '';
+    const m = /filename="?([^"]+)"?/.exec(cd);
+    const name = (m && m[1]) || 'crl-monitor-config.json';
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+    flash('Configuration exported.');
+  } catch (e) { flash('Export failed: ' + e.message); }
+}
+
+async function importConfig(input) {
+  const out = document.getElementById('importResult');
+  const file = input.files && input.files[0];
+  input.value = '';                        // allow re-importing the same file
+  if (!file) return;
+  out.textContent = 'Importing…';
+  let parsed;
+  try {
+    parsed = JSON.parse(await file.text());
+  } catch (e) {
+    out.textContent = 'Could not parse that file as JSON.';
+    return;
+  }
+  try {
+    const res = await mutate(API('/monitors/import'), 'POST', parsed);
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      out.textContent = (j && j.message) || ('Import failed (' + res.status + ').');
+      return;
+    }
+    out.textContent = `Imported: ${j.created} created, ${j.updated} updated, ${j.failed} failed.`;
+    if (j.failed && Array.isArray(j.results)) {
+      const bad = j.results.filter(r => r.status === 'failed')
+        .map(r => `#${r.index + 1} ${r.alias || '(no alias)'}: ${r.reason}`);
+      if (bad.length) out.textContent += '\n' + bad.join('\n');
+    }
+    flash('Configuration imported.');
+    load();
+  } catch (e) { out.textContent = 'Import failed: ' + e.message; }
 }
 
 // ---- Reports ----

@@ -8,6 +8,22 @@ with a `v` prefix (e.g. `v1.2.0`).
 
 ## [Unreleased]
 
+### Added
+- **Bulk import/export & backup of monitor configuration** (#74). A new
+  admin-only `GET /api/monitors/export` downloads a portable JSON snapshot of
+  every monitor's configuration (alias, certificate/issuer PEMs, CRL URL,
+  schedule mode + safety window, selected tests, frequency, retry, enabled)
+  plus the non-secret global settings, with a download-friendly
+  `Content-Disposition`. `POST /api/monitors/import` upserts monitors from that
+  document, idempotently keyed by `cert_alias` (update if the alias exists,
+  else create), validating every record through the normal create/update path
+  and returning a per-record result list (created/updated/failed + reason)
+  without aborting the whole batch on a single bad record. **Export and Import**
+  buttons are available in the Settings dialog. Secrets are never exported — in
+  particular the token-bearing Uptime Kuma push URL is omitted (only a boolean
+  `uptime_kuma_url_set` is reported). Gated to administrators via the existing
+  `is_admin` flag; a comment/README note marks where RBAC will tighten this.
+
 ### Fixed
 - **The scheduler no longer hot-loops on a bad monitor URL** (#18). A CRL or
   Uptime Kuma URL with an out-of-range or non-numeric port raised an uncaught

@@ -2155,6 +2155,22 @@ def _current_user():
     return dict(row) if row is not None else None
 
 
+def _require_admin():
+    """Admin-only gate for privileged bulk operations (config import/export).
+
+    Returns None when the caller may proceed, or a (response, status) tuple to
+    return otherwise. `main` has a single `is_admin` flag rather than full RBAC,
+    so "admin" is exactly that flag today; in open mode the synthetic anonymous
+    principal is an admin, so single-user deployments keep working. When a role
+    model lands, this is the one place to tighten (e.g. a dedicated role)."""
+    u = _current_user()
+    if u is None:
+        return jsonify({"message": "Authentication required"}), 401
+    if not u.get("is_admin"):
+        return jsonify({"message": "Administrator privileges are required."}), 403
+    return None
+
+
 def _login_user(user_id):
     session.clear()
     session["uid"] = user_id
@@ -2513,17 +2529,13 @@ def _validate_payload(data, partial=False):
     return errors
 
 
-@app.route("/api/monitors", methods=["POST"])
-def create_monitor():
-    data = request.get_json(silent=True) or {}
-    errors = _validate_payload(data)
-    if errors:
-        return jsonify({"message": "Validation failed", "errors": errors}), 400
-    db = get_db()
-    if MAX_MONITORS > 0:
-        count = db.execute("SELECT COUNT(*) AS n FROM monitors").fetchone()["n"]
-        if count >= MAX_MONITORS:
-            return jsonify({"message": f"Monitor limit ({MAX_MONITORS}) reached."}), 409
+def _insert_monitor(db, data):
+    """Insert a monitor from a validated payload and seed its audit log.
+
+    Shared by the create route and the bulk-import upsert so there is one
+    source of truth for how a monitor is persisted. The caller commits (import
+    commits per record so one bad record never rolls back the batch) and is
+    responsible for any monitor-count limit check."""
     now = now_iso()
     cur = db.execute(
         """INSERT INTO monitors
@@ -2555,22 +2567,31 @@ def create_monitor():
     # Seed the audit log so disabled-period math has a clean starting point.
     add_audit(db, cur.lastrowid, "created")
     add_audit(db, cur.lastrowid, "enabled" if data.get("enabled", True) else "disabled")
-    db.commit()
-    row = db.execute("SELECT * FROM monitors WHERE id=?", (cur.lastrowid,)).fetchone()
-    return jsonify(monitor_to_dict(row)), 201
+    return db.execute("SELECT * FROM monitors WHERE id=?", (cur.lastrowid,)).fetchone()
 
 
-@app.route("/api/monitors/<int:rid>", methods=["PUT"])
-def update_monitor(rid):
+@app.route("/api/monitors", methods=["POST"])
+def create_monitor():
     data = request.get_json(silent=True) or {}
-    errors = _validate_payload(data, partial=True)
+    errors = _validate_payload(data)
     if errors:
         return jsonify({"message": "Validation failed", "errors": errors}), 400
     db = get_db()
-    row = db.execute("SELECT * FROM monitors WHERE id=?", (rid,)).fetchone()
-    if not row:
-        return jsonify({"message": "Not found"}), 404
+    if MAX_MONITORS > 0:
+        count = db.execute("SELECT COUNT(*) AS n FROM monitors").fetchone()["n"]
+        if count >= MAX_MONITORS:
+            return jsonify({"message": f"Monitor limit ({MAX_MONITORS}) reached."}), 409
+    row = _insert_monitor(db, data)
+    db.commit()
+    return jsonify(monitor_to_dict(row)), 201
 
+
+def _apply_monitor_update(db, row, data):
+    """Apply a partial update to an existing monitor row and audit any
+    enable/disable change; returns the refreshed row. The caller commits.
+
+    Shared by the update route and the bulk-import upsert path."""
+    rid = row["id"]
     fields = {
         "cert_alias": (data.get("cert_alias") or row["cert_alias"]).strip(),
         "cert_pem": (data.get("cert_pem") or row["cert_pem"]).strip(),
@@ -2619,8 +2640,21 @@ def update_monitor(rid):
     # Audit an enable/disable that happened via the edit form.
     if fields["enabled"] != int(bool(row["enabled"])):
         add_audit(db, rid, "enabled" if fields["enabled"] else "disabled")
-    db.commit()
+    return db.execute("SELECT * FROM monitors WHERE id=?", (rid,)).fetchone()
+
+
+@app.route("/api/monitors/<int:rid>", methods=["PUT"])
+def update_monitor(rid):
+    data = request.get_json(silent=True) or {}
+    errors = _validate_payload(data, partial=True)
+    if errors:
+        return jsonify({"message": "Validation failed", "errors": errors}), 400
+    db = get_db()
     row = db.execute("SELECT * FROM monitors WHERE id=?", (rid,)).fetchone()
+    if not row:
+        return jsonify({"message": "Not found"}), 404
+    row = _apply_monitor_update(db, row, data)
+    db.commit()
     return jsonify(monitor_to_dict(row))
 
 
@@ -2673,6 +2707,137 @@ def delete_monitor(rid):
     if cur.rowcount == 0:
         return jsonify({"message": "Not found"}), 404
     return ("", 204)
+
+
+# ---- Bulk import / export (admin-only) ---- #
+# Bump when the export shape changes incompatibly; import accepts this version
+# and tolerates a missing version (a hand-written monitors array).
+CONFIG_EXPORT_VERSION = 1
+
+
+def _monitor_export_dict(row):
+    """A portable, config-only view of a monitor for backup/migration.
+
+    Excludes internal ids and all runtime state (status, last_run, failure
+    counters, ...), keeping only the fields an operator configures. The
+    token-bearing Uptime Kuma push URL is a secret and is NEVER exported; a
+    boolean `uptime_kuma_url_set` records only whether one was configured so the
+    operator knows to re-enter it after an import."""
+    keys = row.keys()
+    return {
+        "cert_alias": row["cert_alias"],
+        "cert_pem": row["cert_pem"],
+        "issuer_pem": row["issuer_pem"],
+        "crl_uri": row["crl_uri"],
+        "frequency_min": row["frequency_min"],
+        "enabled": bool(row["enabled"]),
+        "tests": parse_tests(row["tests"] if "tests" in keys else None),
+        "response_time_ms": row["response_time_ms"] if "response_time_ms" in keys else None,
+        "schedule_mode": row["schedule_mode"] if "schedule_mode" in keys else None,
+        "safety_window_min": row["safety_window_min"] if "safety_window_min" in keys else None,
+        "retry_min": row["retry_min"] if "retry_min" in keys else None,
+        "uptime_kuma_url_set": bool((row["uptime_kuma_url"] or "").strip()),
+    }
+
+
+@app.route("/api/monitors/export", methods=["GET"])
+def export_monitors():
+    """Download a portable JSON snapshot of every monitor's configuration plus
+    the non-secret global settings. Admin-only. Secrets (push-URL tokens, auth
+    credentials, the session secret) are never included."""
+    guard = _require_admin()
+    if guard is not None:
+        return guard
+    db = get_db()
+    rows = db.execute("SELECT * FROM monitors ORDER BY cert_alias").fetchall()
+    payload = {
+        "format": "crl-monitor-config",
+        "version": CONFIG_EXPORT_VERSION,
+        "app_version": __version__,
+        "exported_at": now_iso(),
+        "monitors": [_monitor_export_dict(r) for r in rows],
+        # Non-secret operator settings, included for backup/migration only;
+        # import ignores them (it only upserts monitors).
+        "settings": _settings_dict(db),
+    }
+    body = json.dumps(payload, indent=2, sort_keys=True)
+    resp = app.response_class(body, mimetype="application/json")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    resp.headers["Content-Disposition"] = (
+        f'attachment; filename="crl-monitor-config-{stamp}.json"')
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/api/monitors/import", methods=["POST"])
+def import_monitors():
+    """Upsert monitors from an export document (or a bare monitors array).
+
+    Admin-only. Each record is validated through the normal `_validate_payload`
+    path and upserted idempotently keyed by `cert_alias` (update if the alias
+    exists, else create). A single bad record is reported as `failed` with a
+    reason and does NOT abort the batch; good records are committed one by one.
+    Returns a per-record result list and created/updated/failed counts."""
+    guard = _require_admin()
+    if guard is not None:
+        return guard
+    data = request.get_json(silent=True)
+    if isinstance(data, list):
+        records = data
+    elif isinstance(data, dict):
+        records = data.get("monitors")
+    else:
+        records = None
+    if not isinstance(records, list):
+        return jsonify({"message": "Expected a JSON object with a 'monitors' "
+                        "array (or a JSON array of monitor objects)."}), 400
+
+    db = get_db()
+    results = []
+    created = updated = failed = 0
+    for idx, rec in enumerate(records):
+        alias = (rec.get("cert_alias") or "").strip() if isinstance(rec, dict) else ""
+        if not isinstance(rec, dict):
+            failed += 1
+            results.append({"index": idx, "alias": alias, "status": "failed",
+                            "reason": "Record must be a JSON object."})
+            continue
+        errors = _validate_payload(rec)  # full validation (same as create)
+        if errors:
+            failed += 1
+            results.append({"index": idx, "alias": alias, "status": "failed",
+                            "reason": "; ".join(errors)})
+            continue
+        try:
+            existing = db.execute(
+                "SELECT * FROM monitors WHERE cert_alias=?", (alias,)).fetchone()
+            if existing is not None:
+                _apply_monitor_update(db, existing, rec)
+                db.commit()
+                updated += 1
+                results.append({"index": idx, "alias": alias, "status": "updated"})
+            else:
+                if MAX_MONITORS > 0:
+                    count = db.execute(
+                        "SELECT COUNT(*) AS n FROM monitors").fetchone()["n"]
+                    if count >= MAX_MONITORS:
+                        failed += 1
+                        results.append({"index": idx, "alias": alias,
+                                        "status": "failed",
+                                        "reason": f"Monitor limit ({MAX_MONITORS}) reached."})
+                        continue
+                _insert_monitor(db, rec)
+                db.commit()
+                created += 1
+                results.append({"index": idx, "alias": alias, "status": "created"})
+        except Exception as exc:  # keep going; never let one record abort the batch
+            db.rollback()
+            failed += 1
+            log.warning("[Import] record %d (%r) failed: %s", idx, alias, exc)
+            results.append({"index": idx, "alias": alias, "status": "failed",
+                            "reason": "Internal error importing this record."})
+    return jsonify({"total": len(records), "created": created,
+                    "updated": updated, "failed": failed, "results": results})
 
 
 @app.route("/api/monitors/<int:rid>/check", methods=["POST"])
@@ -2866,18 +3031,24 @@ def list_tests():
 
 
 # ---- Settings ---- #
-@app.route("/api/settings", methods=["GET"])
-def get_settings():
-    db = get_db()
-    rows = db.execute("SELECT key, value FROM settings").fetchall()
+def _settings_dict(db):
+    """Assemble the settings map (booleans decoded, default_tests as a list).
+
+    These are all non-secret, operator-facing knobs; shared by the settings
+    route and the config export."""
     out = {}
-    for r in rows:
+    for r in db.execute("SELECT key, value FROM settings").fetchall():
         v = r["value"]
         if r["key"] == "default_tests":
             out[r["key"]] = parse_tests(v) or []
         else:
             out[r["key"]] = (v == "true") if v in ("true", "false") else v
-    return jsonify(out)
+    return out
+
+
+@app.route("/api/settings", methods=["GET"])
+def get_settings():
+    return jsonify(_settings_dict(get_db()))
 
 
 @app.route("/api/settings", methods=["PUT"])
