@@ -9,6 +9,32 @@ with a `v` prefix (e.g. `v1.2.0`).
 ## [Unreleased]
 
 ### Added
+- **Native notification channels: email (SMTP) and a generic webhook** (#69).
+  Beyond the Uptime Kuma heartbeat, the app can now send its own alerts on a
+  monitor going **down** and **recovering**.
+  - Alerts fire only on status **transitions**, not on every check, and are
+    flap-suppressed: a "down" alert fires only after a configurable number of
+    consecutive failing checks (`CRL_ALERT_FAILURE_THRESHOLD`, default `2`), a
+    "recovered" alert fires once when it returns, and intermediate flaps are
+    swallowed. The decision is a pure function (`compute_alert_transition`) with
+    its state persisted on each monitor (new `alert_failures` / `alert_active`
+    columns, migrated additively).
+  - **Maintenance-aware:** during an active maintenance window the flap state
+    machine is *held* (it does not advance toward a "down" alert) and no
+    notification is sent — the same choke point that already suppresses the
+    Uptime Kuma push.
+  - **Email:** `smtplib` with STARTTLS, implicit-TLS (SMTPS) and plain
+    transports; host/port/from/to/timeout/security are editable in **Settings**
+    (seeded from `CRL_SMTP_*` env vars). The SMTP host is validated against the
+    same SSRF/egress policy as outbound URLs before connecting. SMTP
+    **username/password are env-only secrets** and are never stored in the DB,
+    returned by the API, or logged.
+  - **Webhook:** POSTs a JSON payload through the same `validate_outbound_url` +
+    pinned-IP path as every other outbound request (so internal/blocked targets
+    are refused). The webhook URL may carry a token, so it is stored **masked**
+    and revealed only via a CSRF-guarded admin endpoint; it is never logged in
+    full.
+  - A **Send test** button and endpoint exercise each configured channel.
 - **Per-check response-time history (latency trends)** (#75). A new
   `GET /api/monitors/{id}/response-times?limit=N` endpoint returns a bounded
   series of recent samples (`{timestamp, response_ms, status}`), ordered

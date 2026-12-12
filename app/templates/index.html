@@ -340,6 +340,58 @@
       US-government CAs publish CRLs of tens of MiB).
     </div>
     <input type="number" id="s_maxcrl" min="1" step="1" placeholder="16">
+
+    <h3 style="margin:22px 0 4px">Notifications</h3>
+    <div class="muted small" style="margin-bottom:6px">
+      Native alerts fire only on status <em>transitions</em>, after the failure
+      threshold below, with a recovery alert, and are suppressed during
+      maintenance windows. SMTP username/password are set via environment
+      variables only (never stored here).
+    </div>
+    <label style="margin-top:8px">Alert after N consecutive failing checks</label>
+    <div class="muted small" style="margin-bottom:6px">
+      Flap suppression: a “down” alert fires only once the failing streak
+      reaches this count. 1 alerts on the first failure.
+    </div>
+    <input type="number" id="s_alertthresh" min="1" step="1" placeholder="2">
+
+    <div class="settings-row" style="margin-top:10px">
+      <input type="checkbox" id="s_email_en"><label for="s_email_en" style="margin:0">Enable email (SMTP) alerts</label>
+    </div>
+    <label style="margin-top:8px">SMTP host</label>
+    <input type="text" id="s_smtp_host" placeholder="smtp.example.com" autocomplete="off">
+    <label style="margin-top:8px">SMTP port</label>
+    <input type="number" id="s_smtp_port" min="1" step="1" placeholder="587">
+    <label style="margin-top:8px">Transport security</label>
+    <select id="s_smtp_sec">
+      <option value="starttls">STARTTLS (587)</option>
+      <option value="smtps">Implicit TLS / SMTPS (465)</option>
+      <option value="none">None (plain, not recommended)</option>
+    </select>
+    <label style="margin-top:8px">From address</label>
+    <input type="text" id="s_smtp_from" placeholder="crl-monitor@example.com" autocomplete="off">
+    <label style="margin-top:8px">To addresses (comma-separated)</label>
+    <input type="text" id="s_smtp_to" placeholder="ops@example.com, oncall@example.com" autocomplete="off">
+    <label style="margin-top:8px">SMTP timeout (seconds)</label>
+    <input type="number" id="s_smtp_timeout" min="1" step="1" placeholder="10">
+    <div class="muted small" id="s_smtp_auth_hint" style="margin-top:6px"></div>
+
+    <div class="settings-row" style="margin-top:14px">
+      <input type="checkbox" id="s_wh_en"><label for="s_wh_en" style="margin:0">Enable webhook alerts</label>
+    </div>
+    <label style="margin-top:8px">Webhook URL (POST JSON)</label>
+    <div class="muted small" style="margin-bottom:6px">
+      May contain a token, so it is shown masked. Edit it to replace; leave the
+      mask untouched to keep the stored value.
+    </div>
+    <input type="text" id="s_wh_url" placeholder="https://hooks.example.com/…" autocomplete="off">
+    <button class="secondary" type="button" onclick="revealWebhookUrl()" style="margin-top:6px">Reveal / edit URL</button>
+
+    <div style="margin-top:14px">
+      <button class="secondary" type="button" onclick="sendTestNotifications()">Send test</button>
+      <span id="s_test_result" class="muted small" style="margin-left:8px"></span>
+    </div>
+
     <div class="modal-actions">
       <button class="secondary" onclick="closeSettings()">Cancel</button>
       <button onclick="saveSettings()">Save</button>
@@ -818,9 +870,46 @@ async function openSettings() {
     (s.crl_data_retention_days == null ? '' : s.crl_data_retention_days);
   const maxBytes = parseInt(s.max_crl_bytes) || (16 * 1024 * 1024);
   document.getElementById('s_maxcrl').value = Math.round(maxBytes / (1024 * 1024));
+  // Notifications.
+  document.getElementById('s_alertthresh').value =
+    (s.alert_failure_threshold == null ? '' : s.alert_failure_threshold);
+  document.getElementById('s_email_en').checked = !!s.notify_email_enabled;
+  document.getElementById('s_smtp_host').value = s.notify_smtp_host || '';
+  document.getElementById('s_smtp_port').value =
+    (s.notify_smtp_port == null ? '' : s.notify_smtp_port);
+  document.getElementById('s_smtp_sec').value =
+    (['starttls', 'smtps', 'none'].includes(s.notify_smtp_security) ? s.notify_smtp_security : 'starttls');
+  document.getElementById('s_smtp_from').value = s.notify_smtp_from || '';
+  document.getElementById('s_smtp_to').value = s.notify_smtp_to || '';
+  document.getElementById('s_smtp_timeout').value =
+    (s.notify_smtp_timeout == null ? '' : s.notify_smtp_timeout);
+  document.getElementById('s_smtp_auth_hint').textContent = s.notify_smtp_auth_set
+    ? 'SMTP auth: username/password configured via environment.'
+    : 'SMTP auth: none configured (set CRL_SMTP_USERNAME / CRL_SMTP_PASSWORD in the environment to enable login).';
+  document.getElementById('s_wh_en').checked = !!s.notify_webhook_enabled;
+  // Shown masked; only replaced if the operator reveals + edits it.
+  document.getElementById('s_wh_url').value = s.notify_webhook_url_set ? (s.notify_webhook_url || '') : '';
+  document.getElementById('s_test_result').textContent = '';
   document.getElementById('settingsOverlay').classList.add('open');
 }
 function closeSettings() { document.getElementById('settingsOverlay').classList.remove('open'); }
+// Fetch the full (token-bearing) webhook URL from the CSRF-guarded endpoint so
+// the operator can edit it. Until then only the mask is shown.
+async function revealWebhookUrl() {
+  const res = await mutate(API('/settings/notify-webhook-url'), 'POST');
+  if (!res.ok) { flash('Could not reveal webhook URL.'); return; }
+  const j = await res.json();
+  document.getElementById('s_wh_url').value = j.notify_webhook_url || '';
+}
+async function sendTestNotifications() {
+  const el = document.getElementById('s_test_result');
+  el.textContent = 'Sending…';
+  const res = await mutate(API('/notifications/test'), 'POST');
+  if (!res.ok) { el.textContent = 'Test failed to run.'; return; }
+  const j = await res.json();
+  const fmt = (v) => (v == null ? 'not configured' : v);
+  el.textContent = `email: ${fmt(j.results.email)} · webhook: ${fmt(j.results.webhook)}`;
+}
 async function saveSettings() {
   await mutate(API('/settings'), 'PUT', {
     debug_logging: document.getElementById('s_debug').checked,
@@ -848,6 +937,21 @@ async function saveSettings() {
       return (isNaN(v) || v < 0) ? 90 : v;
     })(),
     max_crl_bytes: (parseInt(document.getElementById('s_maxcrl').value) || 16) * 1024 * 1024,
+    alert_failure_threshold: (() => {
+      const v = parseInt(document.getElementById('s_alertthresh').value);
+      return (isNaN(v) || v < 1) ? 2 : v;
+    })(),
+    notify_email_enabled: document.getElementById('s_email_en').checked,
+    notify_smtp_host: document.getElementById('s_smtp_host').value.trim(),
+    notify_smtp_port: parseInt(document.getElementById('s_smtp_port').value) || 587,
+    notify_smtp_security: document.getElementById('s_smtp_sec').value || 'starttls',
+    notify_smtp_from: document.getElementById('s_smtp_from').value.trim(),
+    notify_smtp_to: document.getElementById('s_smtp_to').value.trim(),
+    notify_smtp_timeout: parseInt(document.getElementById('s_smtp_timeout').value) || 10,
+    notify_webhook_enabled: document.getElementById('s_wh_en').checked,
+    // Sent verbatim; the server ignores it if it still carries the mask (•),
+    // preserving the stored URL when the operator didn't reveal/edit it.
+    notify_webhook_url: document.getElementById('s_wh_url').value,
   });
   globalDefaultTests = selectedTests('s_tests_box');
   showTestPills = document.getElementById('s_pills').checked;

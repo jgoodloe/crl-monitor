@@ -148,6 +148,28 @@ retention window.
 | `RATE_LIMIT_MUTATE` | `60` | Per-IP create/update/delete/settings requests per minute (0 = off). |
 | `RATE_LIMIT_CHECK` | `20` | Per-IP on-demand check requests per minute (0 = off). |
 
+### Notification channels (environment variables)
+
+All of these seed the initial DB defaults and are then editable in **Settings**
+(DB value wins over the env), *except* the two SMTP credentials, which are
+**secrets** read only from the environment — they are never stored in the DB,
+returned by the API, or logged.
+
+| Variable | Default | Secret? | Description |
+|---|---|---|---|
+| `CRL_ALERT_FAILURE_THRESHOLD` | `2` | no | Consecutive failing checks before a **down** alert fires (flap suppression). `1` alerts on the first failure. |
+| `CRL_EMAIL_ENABLED` | `false` | no | Enable the email (SMTP) channel. |
+| `CRL_SMTP_HOST` | *(empty)* | no | SMTP server host. Validated against the same egress/SSRF policy as outbound URLs. |
+| `CRL_SMTP_PORT` | `587` | no | SMTP server port. |
+| `CRL_SMTP_SECURITY` | `starttls` | no | Transport security: `starttls`, `smtps` (implicit TLS), or `none`. |
+| `CRL_SMTP_FROM` | *(empty)* | no | Envelope / header `From` address. |
+| `CRL_SMTP_TO` | *(empty)* | no | Comma-separated recipient addresses. |
+| `CRL_SMTP_TIMEOUT` | `10` | no | SMTP connection timeout (seconds). |
+| `CRL_SMTP_USERNAME` | *(empty)* | **yes** | SMTP auth username. **Env-only secret.** Omit to send without auth. |
+| `CRL_SMTP_PASSWORD` | *(empty)* | **yes** | SMTP auth password. **Env-only secret.** |
+| `CRL_WEBHOOK_ENABLED` | `false` | no | Enable the generic webhook channel. |
+| `CRL_WEBHOOK_URL` | *(empty)* | token-bearing | Webhook endpoint (POST JSON). May embed a token: stored **masked**, revealed only via a CSRF-guarded admin endpoint, never logged in full. |
+
 ## Security
 
 This app has **built-in authentication** (OIDC SSO + a local admin fallback) —
@@ -174,7 +196,12 @@ of how access control is handled.
 - **Secrets.** The Uptime Kuma push URL embeds a token. It is stored in SQLite
   and never logged. The bulk list endpoint returns it **masked**, but the
   single-monitor detail view (used by the edit/clone form) returns it in full so
-  the operator can verify it — keep the app behind your reverse proxy.
+  the operator can verify it — keep the app behind your reverse proxy. The
+  **webhook URL** is handled the same way: stored masked and revealed only via a
+  CSRF-guarded admin endpoint, never logged in full. The **SMTP
+  username/password** are stronger secrets still: they are read only from the
+  environment (`CRL_SMTP_USERNAME` / `CRL_SMTP_PASSWORD`), never persisted to the
+  database, never returned by the API, and never logged.
 - **Error messages.** Network/parse errors are returned to clients as generic,
   category-level messages (full detail is logged server-side) so they can't be
   used as an SSRF reconnaissance oracle.
@@ -317,6 +344,39 @@ chosen *at report time*:
 Individually **excluded** outages (via each downtime's Exclude button) are
 dropped from the calculation regardless of the options above and are flagged
 in the list; the excluded time is surfaced in the per-monitor breakdown.
+
+## Notifications
+
+Besides the Uptime Kuma heartbeat, the app has two **native** alert channels,
+both configured in **Settings** (seeded from the `CRL_*` env vars in the
+[notification table](#notification-channels-environment-variables)):
+
+- **Email (SMTP).** STARTTLS, implicit-TLS (SMTPS) or plain transport, with
+  configurable host/port/from/to/timeout. The SMTP host is validated against the
+  same SSRF/egress policy as every other outbound connection before the socket
+  is opened. SMTP **username/password are env-only secrets** — set
+  `CRL_SMTP_USERNAME` / `CRL_SMTP_PASSWORD` in the environment; they are never
+  stored in the database, returned by the API, or written to the logs.
+- **Webhook.** POSTs a small JSON payload
+  (`event`, `monitor_id`, `alias`, `status`, `message`, `crl_uri`, `timestamp`)
+  through the same validated, IP-pinned outbound path as CRL/Kuma fetches, so it
+  cannot be pointed at internal/blocked addresses. The webhook URL may carry a
+  token, so it is stored **masked**; the full value is shown only via a
+  CSRF-guarded reveal endpoint and is never logged in full.
+
+Alerts fire on status **transitions**, not on every check:
+
+- A **down** alert is sent only once the failing streak reaches
+  `CRL_ALERT_FAILURE_THRESHOLD` consecutive failing checks (flap suppression);
+  intermediate flaps below the threshold send nothing.
+- A **recovered** alert is sent once when the monitor returns to Valid.
+- During an active **maintenance window** the alert state machine is *held* and
+  no notification is sent, so planned work can't raise a false alarm — the same
+  behaviour as the suppressed Uptime Kuma push.
+
+Each channel is **fail-closed**: if it is disabled or not fully configured it is
+simply a no-op. Use the **Send test** button in Settings to exercise every
+configured channel.
 
 ## Selectable verification tests
 

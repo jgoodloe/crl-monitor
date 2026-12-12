@@ -21,6 +21,7 @@ import re
 import json
 import socket
 import ipaddress
+import smtplib
 import sqlite3
 import secrets
 import threading
@@ -28,6 +29,7 @@ import time
 import logging
 from contextlib import closing
 from datetime import datetime, timezone, timedelta
+from email.message import EmailMessage
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 import requests
@@ -86,6 +88,34 @@ CRL_BLOCK_PRIVATE = _env_bool("CRL_BLOCK_PRIVATE", True)
 CRL_ALLOWED_HOSTS = [
     h.strip() for h in os.environ.get("CRL_ALLOWED_HOSTS", "").split(",") if h.strip()
 ]
+
+# --- Native notification channels ------------------------------------------- #
+# Alerts fire on status TRANSITIONS (not every check), after a consecutive-failure
+# threshold, with recovery alerts, and are held/suppressed during maintenance
+# windows. All of the settings below are NON-secret and DB-over-env editable in
+# Settings (these env values only seed the initial DB defaults).
+#
+# Number of consecutive failing checks before a "down" alert fires (flap
+# suppression). 1 alerts on the first failure.
+ALERT_FAILURE_THRESHOLD = int(os.environ.get("CRL_ALERT_FAILURE_THRESHOLD", "2"))
+# Email / SMTP channel (non-secret config).
+EMAIL_ENABLED = _env_bool("CRL_EMAIL_ENABLED", False)
+SMTP_HOST = os.environ.get("CRL_SMTP_HOST", "").strip()
+SMTP_PORT = int(os.environ.get("CRL_SMTP_PORT", "587"))
+SMTP_FROM = os.environ.get("CRL_SMTP_FROM", "").strip()
+SMTP_TO = os.environ.get("CRL_SMTP_TO", "").strip()  # comma-separated recipients
+# Transport security: "starttls" (default), "smtps" (implicit TLS) or "none".
+SMTP_SECURITY = (os.environ.get("CRL_SMTP_SECURITY", "starttls").strip().lower() or "starttls")
+SMTP_TIMEOUT = int(os.environ.get("CRL_SMTP_TIMEOUT", "10"))
+# SMTP auth credentials are SECRETS: env-only, never stored in the DB, never
+# returned by the API and never logged.
+SMTP_USERNAME = os.environ.get("CRL_SMTP_USERNAME", "")
+SMTP_PASSWORD = os.environ.get("CRL_SMTP_PASSWORD", "")
+# Generic webhook channel. The URL may embed a token, so it is stored like the
+# Uptime Kuma push URL: masked in the API and revealed only via a CSRF-guarded
+# admin endpoint; it is never logged in full.
+WEBHOOK_ENABLED = _env_bool("CRL_WEBHOOK_ENABLED", False)
+WEBHOOK_URL = os.environ.get("CRL_WEBHOOK_URL", "").strip()
 
 # --- Reverse-proxy trust ---------------------------------------------------- #
 # Number of proxy hops to trust for X-Forwarded-* headers. 0 disables ProxyFix
@@ -283,6 +313,14 @@ CREATE TABLE IF NOT EXISTS monitors (
     -- for exponential backoff (reset to 0 on the first non-error result).
     retry_min        INTEGER,
     consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    -- Notification flap state machine (independent of consecutive_failures,
+    -- which drives retry/backoff). alert_failures is the current failing streak
+    -- seen by compute_alert_transition; alert_active is 1 while a "down" alert is
+    -- outstanding (set when the threshold is crossed, cleared on recovery). Both
+    -- are HELD unchanged during a maintenance window so an intentional outage
+    -- doesn't advance into a "down" alert.
+    alert_failures   INTEGER NOT NULL DEFAULT 0,
+    alert_active     INTEGER NOT NULL DEFAULT 0,
     -- Last observed CRL Number (cRLNumber ext), kept as a decimal string since
     -- it can exceed 64 bits; used to detect a rolled-back/replayed CRL.
     last_crl_number  TEXT,
@@ -412,6 +450,22 @@ DEFAULT_SETTINGS = {
     # operator can raise it for large CRLs (e.g. some US-government CAs publish
     # CRLs of tens of MiB). Defaults to the MAX_CRL_BYTES env value.
     "max_crl_bytes": str(MAX_CRL_BYTES),
+    # --- Native notification channels (all non-secret; DB-over-env) --------- #
+    # Consecutive failing checks before a "down" alert fires (flap suppression).
+    "alert_failure_threshold": str(ALERT_FAILURE_THRESHOLD),
+    # Email / SMTP channel.
+    "notify_email_enabled": "true" if EMAIL_ENABLED else "false",
+    "notify_smtp_host": SMTP_HOST,
+    "notify_smtp_port": str(SMTP_PORT),
+    "notify_smtp_from": SMTP_FROM,
+    "notify_smtp_to": SMTP_TO,
+    "notify_smtp_security": SMTP_SECURITY,
+    "notify_smtp_timeout": str(SMTP_TIMEOUT),
+    # Generic webhook channel. notify_webhook_url is token-bearing: stored here
+    # (seeded from CRL_WEBHOOK_URL) but masked in the API; the SMTP username /
+    # password are NOT settings keys — they stay env-only secrets.
+    "notify_webhook_enabled": "true" if WEBHOOK_ENABLED else "false",
+    "notify_webhook_url": WEBHOOK_URL,
 }
 
 
@@ -447,6 +501,10 @@ def _migrate(db):
         ("consecutive_failures",
          "ALTER TABLE monitors ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0"),
         ("last_kuma_push", "ALTER TABLE monitors ADD COLUMN last_kuma_push TEXT"),
+        ("alert_failures",
+         "ALTER TABLE monitors ADD COLUMN alert_failures INTEGER NOT NULL DEFAULT 0"),
+        ("alert_active",
+         "ALTER TABLE monitors ADD COLUMN alert_active INTEGER NOT NULL DEFAULT 0"),
     ):
         if col not in have:
             db.execute(ddl)
@@ -574,6 +632,39 @@ def validate_outbound_url(url):
     # a hostile resolver can't swap in a blocked address between now and the
     # request (DNS rebinding).
     return hostname, validated[0]
+
+
+def validate_smtp_host(host, port=None):
+    """Apply the same egress/SSRF policy as validate_outbound_url() to an SMTP
+    host before we open a (non-HTTP) smtplib connection to it.
+
+    SMTP is not http/https so it skips the scheme/URL machinery, but every
+    address the host resolves to must still clear the same loopback / link-local
+    / multicast / reserved / (optionally) private-range checks and allowlist.
+    Raises UnsafeURLError when the host is empty, unresolvable, or maps to a
+    blocked/internal address. Returns the (stripped) host on success."""
+    if not host or not host.strip():
+        raise UnsafeURLError("empty SMTP host")
+    host = host.strip()
+    try:
+        infos = socket.getaddrinfo(host, port or 0, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as e:
+        raise UnsafeURLError(f"SMTP host does not resolve: {e}")
+    saw = False
+    for info in infos:
+        addr = info[4][0].split("%")[0]  # strip any IPv6 zone id
+        ip = ipaddress.ip_address(addr)
+        allowed = _host_in_allowlist(host, ip)
+        if ip.is_loopback or ip.is_link_local or ip.is_multicast \
+                or ip.is_reserved or ip.is_unspecified:
+            if not allowed:
+                raise UnsafeURLError(f"destination {addr} is not permitted")
+        elif ip.is_private and CRL_BLOCK_PRIVATE and not allowed:
+            raise UnsafeURLError(f"destination {addr} is in a private range")
+        saw = True
+    if not saw:
+        raise UnsafeURLError("SMTP host does not resolve to any address")
+    return host
 
 
 # --------------------------------------------------------------------------- #
@@ -1390,6 +1481,195 @@ def push_to_uptime_kuma(url, status, message, logging_enabled=True):
 
 
 # --------------------------------------------------------------------------- #
+# Native notification channels (email / webhook): transition + flap suppression
+# --------------------------------------------------------------------------- #
+def compute_alert_transition(prev_failures, alert_active, is_failing, threshold):
+    """Pure flap-suppression state machine for status-transition alerting.
+
+    Given the prior failing streak, whether a "down" alert is already
+    outstanding, whether this check is failing, and the consecutive-failure
+    threshold, return ``(new_failures, new_alert_active, event)`` where ``event``
+    is one of ``None`` / ``"down"`` / ``"recovered"``.
+
+    - A "down" alert fires once, only when the failing streak first reaches the
+      threshold (intermediate flaps below it produce no event).
+    - While an alert is active, further failing checks repeat no event.
+    - A non-failing check clears the streak and fires "recovered" exactly once if
+      an alert was active, otherwise produces no event.
+
+    Pure: no I/O, no clock — the caller persists the returned state.
+    """
+    prev_failures = int(prev_failures or 0)
+    alert_active = bool(alert_active)
+    threshold = max(1, int(threshold or 1))
+    if is_failing:
+        new_failures = prev_failures + 1
+        if not alert_active and new_failures >= threshold:
+            return new_failures, True, "down"
+        return new_failures, alert_active, None
+    # Recovered / healthy check: streak resets to 0.
+    if alert_active:
+        return 0, False, "recovered"
+    return 0, False, None
+
+
+def resolve_alert_threshold(db):
+    """The consecutive-failure threshold before a "down" alert fires: the
+    configured setting, falling back to the env-seeded default. Clamped >= 1."""
+    try:
+        return max(1, int(get_setting(db, "alert_failure_threshold",
+                                      str(ALERT_FAILURE_THRESHOLD))))
+    except (TypeError, ValueError):
+        return max(1, ALERT_FAILURE_THRESHOLD)
+
+
+def _alert_subject_body(row, result, event):
+    """Human-readable subject + body for an email alert. Carries no secrets."""
+    alias = row["cert_alias"]
+    verb = "RECOVERED" if event == "recovered" else "DOWN"
+    subject = f"[CRL Monitor] {alias} {verb} ({result.status})"
+    body = (
+        f"Monitor: {alias}\n"
+        f"Event:   {event}\n"
+        f"Status:  {result.status}\n"
+        f"Message: {result.message}\n"
+        f"CRL URI: {row['crl_uri']}\n"
+        f"Time:    {datetime.now(timezone.utc).isoformat()}\n"
+    )
+    return subject, body
+
+
+def _alert_payload(row, result, event):
+    """JSON body POSTed to the webhook. Carries no secrets."""
+    return {
+        "event": event,                       # "down" | "recovered"
+        "monitor_id": row["id"],
+        "alias": row["cert_alias"],
+        "status": result.status,
+        "message": result.message,
+        "crl_uri": row["crl_uri"],
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def send_email_notification(db, subject, body):
+    """Send one alert email via SMTP (STARTTLS / implicit-TLS / plain).
+
+    Fail-closed: returns None when the channel is disabled or not fully
+    configured (no host / sender / recipients). The SMTP host is validated
+    against the same egress policy as outbound URLs before connecting. Auth
+    credentials are read from the environment only and are never logged.
+
+    Returns a short outcome token: None (not configured), 'ok', 'blocked'
+    (egress policy) or 'error' (SMTP/network failure)."""
+    if get_setting(db, "notify_email_enabled") != "true":
+        return None
+    host = (get_setting(db, "notify_smtp_host", SMTP_HOST) or "").strip()
+    sender = (get_setting(db, "notify_smtp_from", SMTP_FROM) or "").strip()
+    recipients = [r.strip() for r in
+                  (get_setting(db, "notify_smtp_to", SMTP_TO) or "").split(",") if r.strip()]
+    if not host or not sender or not recipients:
+        return None  # fail-closed: incomplete configuration is a no-op
+    try:
+        port = int(get_setting(db, "notify_smtp_port", str(SMTP_PORT)))
+    except (TypeError, ValueError):
+        port = SMTP_PORT
+    try:
+        timeout = int(get_setting(db, "notify_smtp_timeout", str(SMTP_TIMEOUT)))
+    except (TypeError, ValueError):
+        timeout = SMTP_TIMEOUT
+    security = (get_setting(db, "notify_smtp_security", SMTP_SECURITY) or "starttls").lower()
+    if security not in ("starttls", "smtps", "none"):
+        security = "starttls"
+
+    try:
+        validate_smtp_host(host, port)
+    except UnsafeURLError as e:
+        log.warning("[Notify] SMTP host blocked by egress policy: %s", e)
+        return "blocked"
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = sender
+    msg["To"] = ", ".join(recipients)
+    msg.set_content(body)
+    try:
+        if security == "smtps":
+            with smtplib.SMTP_SSL(host, port, timeout=timeout) as s:
+                if SMTP_USERNAME:
+                    s.login(SMTP_USERNAME, SMTP_PASSWORD)
+                s.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=timeout) as s:
+                if security == "starttls":
+                    s.starttls()
+                if SMTP_USERNAME:
+                    s.login(SMTP_USERNAME, SMTP_PASSWORD)
+                s.send_message(msg)
+    except Exception:
+        # Never log the exception — it can echo credentials/host detail.
+        log.warning("[Notify] email send failed (SMTP error).")
+        return "error"
+    log.info("[Notify] alert email sent to %d recipient(s).", len(recipients))
+    return "ok"
+
+
+def send_webhook_notification(db, payload):
+    """POST a JSON alert payload to the configured webhook.
+
+    Fail-closed: returns None when disabled or no URL is set. The request always
+    goes through validate_outbound_url() + the pinned-IP path (never a raw
+    requests call), and the URL (which may carry a token) is never logged.
+
+    Returns: None (not configured), 'ok' (2xx), 'blocked' (egress policy),
+    'error' (network failure) or 'failed' (reached but non-2xx)."""
+    if get_setting(db, "notify_webhook_enabled") != "true":
+        return None
+    url = (get_setting(db, "notify_webhook_url", WEBHOOK_URL) or "").strip()
+    if not url:
+        return None
+    try:
+        pin_host, pin_ip = validate_outbound_url(url)
+    except UnsafeURLError as e:
+        log.warning("[Notify] webhook URL blocked by egress policy: %s", e)
+        return "blocked"
+    try:
+        resp = _pinned_request(
+            "POST", url, pin_host, pin_ip,
+            json=payload, timeout=5, allow_redirects=False,
+        )
+    except requests.exceptions.RequestException:
+        # Don't log the exception — it can contain the full URL (token).
+        log.warning("[Notify] webhook POST failed (network error).")
+        return "error"
+    if 200 <= resp.status_code < 300:
+        log.info("[Notify] webhook delivered (HTTP %s).", resp.status_code)
+        return "ok"
+    log.warning("[Notify] webhook not accepted (HTTP %s).", resp.status_code)
+    return "failed"
+
+
+def dispatch_notifications(db, row, result, event):
+    """Fan an alert out to every enabled native channel. Each channel is isolated
+    so one failing channel can't break the check or the others. Returns a dict of
+    per-channel outcome tokens (see the send_* functions)."""
+    subject, body = _alert_subject_body(row, result, event)
+    payload = _alert_payload(row, result, event)
+    outcomes = {}
+    try:
+        outcomes["email"] = send_email_notification(db, subject, body)
+    except Exception:
+        log.exception("[Notify] email dispatch raised")
+        outcomes["email"] = "error"
+    try:
+        outcomes["webhook"] = send_webhook_notification(db, payload)
+    except Exception:
+        log.exception("[Notify] webhook dispatch raised")
+        outcomes["webhook"] = "error"
+    return outcomes
+
+
+# --------------------------------------------------------------------------- #
 # Worker: run a single monitor's check and persist results
 # --------------------------------------------------------------------------- #
 def resolve_tests(db, row):
@@ -1582,6 +1862,10 @@ def _run_monitor_check(db, row):
 
     now = datetime.now(timezone.utc)
     prev_status = row["status"]
+    # Compute the maintenance state once: it both suppresses the Uptime Kuma push
+    # below and HOLDS the notification flap state machine, so an intentional
+    # window can't advance a monitor into a "down" alert.
+    in_maint = _in_maintenance_window(db, rid, now)
     # Failure-retry: on an Error, re-check after the (optionally backing-off)
     # retry interval instead of the normal schedule; reset the streak otherwise.
     prev_failures = row["consecutive_failures"] if "consecutive_failures" in row.keys() else 0
@@ -1606,16 +1890,35 @@ def _run_monitor_check(db, row):
                          else (row["last_crl_number"]
                                if "last_crl_number" in row.keys() else None))
 
+    # Notification flap state machine. "Failing" mirrors the Uptime Kuma up/down
+    # mapping (anything other than Valid is down). During a maintenance window we
+    # HOLD the state unchanged and fire nothing, so a planned outage neither
+    # advances toward a "down" alert nor emits a spurious "recovered".
+    prev_alert_failures = row["alert_failures"] if "alert_failures" in row.keys() else 0
+    prev_alert_active = row["alert_active"] if "alert_active" in row.keys() else 0
+    is_failing = result.status != "Valid"
+    if in_maint:
+        new_alert_failures = int(prev_alert_failures or 0)
+        new_alert_active = int(bool(prev_alert_active))
+        alert_event = None
+    else:
+        new_alert_failures, new_alert_active, alert_event = compute_alert_transition(
+            prev_alert_failures, prev_alert_active, is_failing,
+            resolve_alert_threshold(db),
+        )
+
     db.execute(
         """UPDATE monitors
               SET last_run=?, next_run=?, status=?, last_message=?,
                   response_ms=?, this_update=?, next_update=?, last_checks=?,
-                  last_crl_number=?, consecutive_failures=?, updated_at=?
+                  last_crl_number=?, consecutive_failures=?,
+                  alert_failures=?, alert_active=?, updated_at=?
             WHERE id=?""",
         (
             now.isoformat(), next_run, result.status, result.message,
             result.response_ms, result.this_update, result.next_update,
             json.dumps(result.checks), stored_crl_number, consecutive,
+            new_alert_failures, 1 if new_alert_active else 0,
             now.isoformat(), rid,
         ),
     )
@@ -1654,9 +1957,9 @@ def _run_monitor_check(db, row):
     #
     # An active maintenance window suppresses the outbound push entirely (the
     # check above, including its history/status row, is still recorded). This is
-    # the single choke point for maintenance-aware notifications: future
-    # channels reuse _in_maintenance_window here rather than re-querying windows.
-    if _in_maintenance_window(db, rid, now):
+    # the single choke point for maintenance-aware notifications: the native
+    # channels below reuse the same ``in_maint`` decision rather than re-querying.
+    if in_maint:
         kuma_result = "maint"
         if debug:
             log.info("[Worker] '%s' in maintenance window; suppressing Uptime Kuma push",
@@ -1667,6 +1970,16 @@ def _run_monitor_check(db, row):
     db.execute("UPDATE monitors SET last_kuma_push=? WHERE id=?", (kuma_result, rid))
     db.commit()
     result.kuma_push = kuma_result
+
+    # Native notification channels: fire only on a status TRANSITION detected by
+    # the flap state machine above, and never while in a maintenance window
+    # (alert_event is forced None there). Isolated so a channel failure can't
+    # break the check loop.
+    if alert_event and not in_maint:
+        try:
+            dispatch_notifications(db, row, result, alert_event)
+        except Exception:
+            log.exception("[Notify] dispatch failed for id=%s", rid)
     return result
 
 
@@ -2399,6 +2712,12 @@ def monitor_to_dict(row, include_pem=True):
         # Read-only diagnostics.
         "consecutive_failures": (row["consecutive_failures"]
                                  if "consecutive_failures" in row.keys() else 0),
+        # Read-only: notification flap state (streak + whether a "down" alert is
+        # currently outstanding for this monitor).
+        "alert_failures": (row["alert_failures"]
+                           if "alert_failures" in row.keys() else 0),
+        "alert_active": bool(row["alert_active"]
+                             if "alert_active" in row.keys() else 0),
         # Read-only: the last observed CRL Number (decimal string), or None.
         "last_crl_number": (row["last_crl_number"]
                             if "last_crl_number" in row.keys() else None),
@@ -2936,8 +3255,17 @@ def get_settings():
         v = r["value"]
         if r["key"] == "default_tests":
             out[r["key"]] = parse_tests(v) or []
+        elif r["key"] == "notify_webhook_url":
+            # Token-bearing: never return the full value here. The masked form is
+            # display-only; the Settings UI pulls the full URL from the dedicated
+            # CSRF-guarded reveal endpoint only when the operator edits it.
+            out["notify_webhook_url"] = _mask_secret_url(v)
+            out["notify_webhook_url_set"] = bool((v or "").strip())
         else:
             out[r["key"]] = (v == "true") if v in ("true", "false") else v
+    # SMTP auth is an env-only secret; surface only whether it is configured so
+    # the UI can show a hint, never the username/password themselves.
+    out["notify_smtp_auth_set"] = bool(SMTP_USERNAME)
     return jsonify(out)
 
 
@@ -2970,6 +3298,26 @@ def put_settings():
         elif k == "crl_data_retention_days":
             n = _int_or_none(v)
             sv = str(max(0, n) if n is not None else DEFAULT_CRL_DATA_RETENTION_DAYS)
+        elif k == "alert_failure_threshold":
+            n = _int_or_none(v)
+            sv = str(max(1, n) if n is not None else ALERT_FAILURE_THRESHOLD)
+        elif k == "notify_smtp_port":
+            n = _int_or_none(v)
+            sv = str(n if (n is not None and 0 < n < 65536) else SMTP_PORT)
+        elif k == "notify_smtp_timeout":
+            n = _int_or_none(v)
+            sv = str(max(1, n) if n is not None else SMTP_TIMEOUT)
+        elif k == "notify_smtp_security":
+            sv = v if v in ("starttls", "smtps", "none") else "starttls"
+        elif k in ("notify_smtp_host", "notify_smtp_from", "notify_smtp_to"):
+            sv = str(v or "").strip()
+        elif k == "notify_webhook_url":
+            # Token-bearing: GET returns a masked placeholder. Ignore a value that
+            # still carries the mask (the form was not edited) so we never clobber
+            # the stored URL with "••••"; an explicit empty string clears it.
+            if v is None or "•" in str(v):
+                continue
+            sv = str(v).strip()
         elif v is True:
             sv = "true"
         elif v is False:
@@ -2983,6 +3331,53 @@ def put_settings():
         )
     db.commit()
     return get_settings()
+
+
+@app.route("/api/settings/notify-webhook-url", methods=["POST"])
+def reveal_webhook_url():
+    """Return the full (token-bearing) webhook URL. CSRF-guarded (POST under
+    /api/ requires the X-Requested-With header the global guard enforces) and
+    gated by the login guard when auth is enabled, so the masked Settings form
+    can fetch the real value only for an authenticated operator editing it. The
+    URL is never logged."""
+    db = get_db()
+    url = get_setting(db, "notify_webhook_url", "") or ""
+    return jsonify({"notify_webhook_url": url})
+
+
+@app.route("/api/notifications/test", methods=["POST"])
+def test_notifications():
+    """Exercise every enabled native channel with a synthetic alert so an
+    operator can confirm configuration. CSRF-guarded (POST + X-Requested-With)
+    and login-gated. Returns the per-channel outcome tokens; a channel that is
+    disabled / unconfigured reports null (fail-closed no-op)."""
+    db = get_db()
+    now = now_iso()
+    # A throwaway row-like mapping + result; never touches the DB.
+    fake_row = {
+        "id": 0,
+        "cert_alias": "Test notification",
+        "crl_uri": "(send-test)",
+    }
+    fake_result = CRLResult(
+        status="Error",
+        message="This is a CRL Monitor test notification.",
+        response_ms=0,
+    )
+    subject, body = _alert_subject_body(fake_row, fake_result, "down")
+    payload = _alert_payload(fake_row, fake_result, "down")
+    outcomes = {}
+    try:
+        outcomes["email"] = send_email_notification(db, subject, body)
+    except Exception:
+        log.exception("[Notify] test email dispatch raised")
+        outcomes["email"] = "error"
+    try:
+        outcomes["webhook"] = send_webhook_notification(db, payload)
+    except Exception:
+        log.exception("[Notify] test webhook dispatch raised")
+        outcomes["webhook"] = "error"
+    return jsonify({"results": outcomes, "sent_at": now})
 
 
 # Initialise DB, provision the break-glass admin, enforce the fail-closed auth
