@@ -51,7 +51,7 @@ from passlib.context import CryptContext
 # and the release job checks it against the git tag, so a stale version string
 # can never ship. Keep it a plain double-quoted string literal on its own line
 # below (the release tooling reads it with a regex, taking the first match).
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 # --------------------------------------------------------------------------- #
 # Configuration (all via environment variables)
