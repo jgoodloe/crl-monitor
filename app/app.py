@@ -222,6 +222,8 @@ EVAL_TESTS = [
     ("idp",           "Issuing Distribution Point scope consistency"),
     ("delta_crl",     "Delta CRL fetched and applied (Freshest CRL)"),
     ("response_time", "Response-time threshold (download under the limit)"),
+    ("cert_expiry",   "Monitored certificate expiry (warn before, fail once expired)"),
+    ("issuer_expiry", "Issuer certificate expiry (warn before, fail once expired)"),
 ]
 # Foundational tests are prerequisites in a chain (each enables the next); when
 # one fails the check cannot continue and dependent tests are skipped. Whether
@@ -239,13 +241,20 @@ def test_group(key):
     return "foundational" if key in FOUNDATIONAL_KEYS else "evaluation"
 
 
-# Default set for new installs: every foundational step, plus the evaluation
-# tests except `response_time` (depends on a threshold). It is opt-in.
+# Default set for new installs: every foundational step, plus the core CRL
+# evaluation tests. The threshold-driven / specialised tests (`response_time`,
+# `cert_expiry`, `issuer_expiry`) and the advisory ones (`crl_number`,
+# `weak_signature`, `idp`, `delta_crl`) are opt-in.
 DEFAULT_TESTS = FOUNDATIONAL_KEYS + [
     "cert_status", "crl_signature", "issuer_match", "this_update", "next_update",
 ]
 # Fallback response-time threshold (ms) when neither monitor nor global set.
 DEFAULT_RESPONSE_TIME_MS = 5000
+# How many days before a certificate's own notAfter the cert_expiry /
+# issuer_expiry tests begin to WARN (they FAIL once the cert has expired).
+# Env-configurable (CRL_ prefix), overridable at runtime via the
+# `cert_expiry_warn_days` setting (DB-over-env, see resolve_cert_expiry_warn_days).
+CERT_EXPIRY_WARN_DAYS = int(os.environ.get("CRL_CERT_EXPIRY_WARN_DAYS", "30"))
 
 # --------------------------------------------------------------------------- #
 # Scheduling modes
@@ -455,6 +464,9 @@ DEFAULT_SETTINGS = {
     # Global default response-time threshold (ms) for the response_time test,
     # used by any monitor that doesn't set its own.
     "default_response_time_ms": str(DEFAULT_RESPONSE_TIME_MS),
+    # Days before a certificate's notAfter that the cert_expiry / issuer_expiry
+    # tests start to WARN. Defaults to the CRL_CERT_EXPIRY_WARN_DAYS env value.
+    "cert_expiry_warn_days": str(CERT_EXPIRY_WARN_DAYS),
     # Global default scheduling mode ("frequency" | "next_update") and the safety
     # window (minutes) added after a CRL's nextUpdate in next_update mode. Applied
     # to any monitor that doesn't set its own.
@@ -768,7 +780,8 @@ class CRLResult:
         self.crl_issuer = crl_issuer
         self.revoked_count = revoked_count
         # Per-test outcomes: list of {key, label, status, message} where status
-        # is one of pass | fail | skip.
+        # is one of pass | warn | fail | skip (warn is non-failing, e.g. a cert
+        # approaching expiry).
         self.checks = checks or []
 
 
@@ -1031,6 +1044,51 @@ def _verify_crl_signature(crl, issuer):
         return False, f"CRL signature could not be verified ({e})."
 
 
+def _cert_not_after(cert):
+    """Return the certificate's notAfter as an aware UTC datetime.
+
+    Prefers the timezone-aware ``not_valid_after_utc`` accessor (cryptography
+    >= 42) and falls back to the deprecated naive ``not_valid_after`` (coerced
+    to UTC) on older versions. Returns None when neither can be read, so the
+    caller can degrade gracefully / fail closed.
+    """
+    try:
+        na = cert.not_valid_after_utc
+    except AttributeError:
+        try:
+            na = cert.not_valid_after
+        except AttributeError:
+            return None
+    return _aware(na)
+
+
+def _eval_cert_expiry(cert, warn_days, subject):
+    """Evaluate a certificate's own expiry against the warn-day threshold.
+
+    Returns (status, message) where status is ``pass`` | ``warn`` | ``fail``:
+    FAIL once the cert has expired, WARN while it expires within ``warn_days``,
+    PASS otherwise. Fails closed with a clear message if notAfter is unreadable.
+    The days remaining (or days overdue) are included in the message.
+    """
+    now = datetime.now(timezone.utc)
+    not_after = _cert_not_after(cert)
+    if not_after is None:
+        return "fail", f"The {subject}'s expiry date (notAfter) could not be read."
+    remaining = not_after - now
+    secs = remaining.total_seconds()
+    if secs <= 0:
+        overdue = int(-secs // 86400)
+        return "fail", (f"The {subject} has expired: notAfter {not_after.isoformat()} "
+                        f"({overdue} day(s) ago).")
+    days_left = int(secs // 86400)
+    if remaining <= timedelta(days=max(0, warn_days)):
+        return "warn", (f"The {subject} expires in {days_left} day(s) "
+                        f"(notAfter {not_after.isoformat()}), within the "
+                        f"{warn_days}-day warning window.")
+    return "pass", (f"The {subject} is valid for {days_left} more day(s) "
+                    f"(notAfter {not_after.isoformat()}).")
+
+
 def _crl_update_window(crl):
     """Return (last_update, next_update) as aware UTC datetimes."""
     try:
@@ -1043,7 +1101,8 @@ def _crl_update_window(crl):
 def _evaluate_tests(enabled, crl, this_update, next_update, issuer, cert,
                     elapsed_ms=None, threshold_ms=0,
                     crl_number=None, prev_crl_number=None, crl_url=None,
-                    delta_crl=None, delta_eval=None):
+                    delta_crl=None, delta_eval=None,
+                    cert_expiry_warn_days=CERT_EXPIRY_WARN_DAYS):
     """Run the enabled selectable tests against a successfully parsed CRL.
 
     Returns (checks, revoked) where `revoked` is True when the certificate's
@@ -1068,10 +1127,12 @@ def _evaluate_tests(enabled, crl, this_update, next_update, issuer, cert,
                 revoked, revoked_entry = True, d_entry
     checks = []
 
-    def add(key, ok, message):
+    def add(key, ok, message, status=None):
+        # `status` lets a test record a non-binary outcome (e.g. "warn");
+        # otherwise it's the usual pass/fail from the boolean.
         checks.append({
             "key": key, "label": TEST_LABELS[key],
-            "status": "pass" if ok else "fail", "message": message,
+            "status": status or ("pass" if ok else "fail"), "message": message,
         })
 
     if "cert_status" in enabled:
@@ -1168,6 +1229,15 @@ def _evaluate_tests(enabled, crl, this_update, next_update, issuer, cert,
             add("response_time", True,
                 f"Response time {elapsed_ms} ms is within the {limit} ms threshold.")
 
+    if "cert_expiry" in enabled:
+        status, msg = _eval_cert_expiry(cert, cert_expiry_warn_days, "certificate")
+        add("cert_expiry", status == "pass", msg, status=status)
+
+    if "issuer_expiry" in enabled:
+        status, msg = _eval_cert_expiry(issuer, cert_expiry_warn_days,
+                                        "issuer certificate")
+        add("issuer_expiry", status == "pass", msg, status=status)
+
     return checks, revoked
 
 
@@ -1199,12 +1269,18 @@ def _derive_status(checks, revoked):
 
 def _compose_message(checks, enabled):
     failed = [c for c in checks if c["status"] == "fail"]
+    warned = [c for c in checks if c["status"] == "warn"]
     skipped = [c for c in checks if c["status"] == "skip"]
     if not enabled:
         return "No verification tests selected."
     if failed:
         return (f"{len(failed)} of {len(enabled)} checks failed: "
                 + " ".join(c["message"] for c in failed))
+    if warned:
+        # A warning doesn't fail the status (see _derive_status) but should be
+        # surfaced — e.g. a certificate approaching its expiry.
+        return (f"{len(warned)} of {len(enabled)} checks warned: "
+                + " ".join(c["message"] for c in warned))
     if skipped:
         # A deselected prerequisite step failed: nothing failed the status, but
         # the dependent tests could not run.
@@ -1251,7 +1327,7 @@ def _download_crl(url, timeout, max_bytes):
 
 def run_crl_check(cert_pem, issuer_pem, crl_uri, enabled_tests=None,
                   timeout=CRL_TIMEOUT, threshold_ms=0, max_bytes=MAX_CRL_BYTES,
-                  prev_crl_number=None):
+                  prev_crl_number=None, cert_expiry_warn_days=CERT_EXPIRY_WARN_DAYS):
     """Resolve a CRL distribution point, download the CRL, parse it, and
     evaluate the selected verification tests.
 
@@ -1389,6 +1465,7 @@ def run_crl_check(cert_pem, issuer_pem, crl_uri, enabled_tests=None,
         elapsed_ms=elapsed_ms, threshold_ms=threshold_ms,
         crl_number=crl_number, prev_crl_number=prev_crl_number, crl_url=url,
         delta_crl=delta_crl, delta_eval=delta_eval,
+        cert_expiry_warn_days=cert_expiry_warn_days,
     )
     checks.extend(eval_checks)
 
@@ -1730,6 +1807,17 @@ def resolve_threshold_ms(db, row):
         return DEFAULT_RESPONSE_TIME_MS
 
 
+def resolve_cert_expiry_warn_days(db):
+    """The warn-ahead window (days) for the cert_expiry / issuer_expiry tests:
+    the configured `cert_expiry_warn_days` setting, falling back to the
+    CERT_EXPIRY_WARN_DAYS default when unset, invalid, or negative."""
+    try:
+        n = int(get_setting(db, "cert_expiry_warn_days", str(CERT_EXPIRY_WARN_DAYS)))
+        return n if n >= 0 else CERT_EXPIRY_WARN_DAYS
+    except (TypeError, ValueError):
+        return CERT_EXPIRY_WARN_DAYS
+
+
 def resolve_max_crl_bytes(db):
     """The maximum CRL download size (bytes): the configured `max_crl_bytes`
     setting, falling back to the MAX_CRL_BYTES default when unset or invalid."""
@@ -1876,6 +1964,7 @@ def _run_monitor_check(db, row):
     enabled_tests = resolve_tests(db, row)
     threshold_ms = resolve_threshold_ms(db, row)
     max_bytes = resolve_max_crl_bytes(db)
+    cert_expiry_warn_days = resolve_cert_expiry_warn_days(db)
     schedule_mode = resolve_schedule_mode(db, row)
     safety_window_min = resolve_safety_window_min(db, row)
     if debug:
@@ -1891,6 +1980,7 @@ def _run_monitor_check(db, row):
         row["cert_pem"], row["issuer_pem"], row["crl_uri"], enabled_tests,
         threshold_ms=threshold_ms, max_bytes=max_bytes,
         prev_crl_number=prev_crl_number,
+        cert_expiry_warn_days=cert_expiry_warn_days,
     )
 
     now = datetime.now(timezone.utc)
