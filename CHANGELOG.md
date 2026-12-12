@@ -9,6 +9,19 @@ with a `v` prefix (e.g. `v1.2.0`).
 ## [Unreleased]
 
 ### Added
+- **Prometheus/OpenMetrics `/metrics` endpoint** (#70). A new read-only
+  `GET /metrics` route hand-renders the Prometheus text exposition format
+  (`text/plain; version=0.0.4`) straight from the database — it never triggers
+  a check and never emits secrets. It exposes per-monitor gauges labelled by
+  `id` and `alias` (label values are escaped): `crl_monitor_up`,
+  `crl_monitor_last_check_age_seconds`, `crl_monitor_response_time_ms`,
+  `crl_monitor_revoked_certificates` (from the latest snapshot),
+  `crl_monitor_next_update_seconds`, and `crl_monitor_consecutive_failures`,
+  plus `crl_monitor_build_info` and `crl_monitor_scrape_monitors_total`. The
+  endpoint is fail-closed: when authentication is active it requires a session
+  like the rest of the API unless the new `CRL_METRICS_PUBLIC=true` opt-in is
+  set, which permits anonymous scrapes (e.g. by a Prometheus server that cannot
+  log in). No new dependency is added.
 - **Certificate & issuer expiry warning tests** (#73). Two new opt-in evaluation
   tests, `cert_expiry` and `issuer_expiry`, check the monitored certificate's
   and the issuer certificate's own `notAfter` (read via the tz-aware

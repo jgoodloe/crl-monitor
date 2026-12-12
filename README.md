@@ -147,6 +147,7 @@ retention window.
 | `MAX_MONITORS` | `100` | Maximum monitors (0 = unlimited). |
 | `RATE_LIMIT_MUTATE` | `60` | Per-IP create/update/delete/settings requests per minute (0 = off). |
 | `RATE_LIMIT_CHECK` | `20` | Per-IP on-demand check requests per minute (0 = off). |
+| `CRL_METRICS_PUBLIC` | `false` | Allow **unauthenticated** scrapes of the Prometheus [`/metrics`](#metrics) endpoint. Default fail-closed: when auth is active `/metrics` needs a session like the rest of the API. Set `true` so a Prometheus server (which cannot log in) can scrape it anonymously — only when the endpoint is reachable solely by trusted collectors. No effect in open mode, where every route is already anonymous. |
 
 ### Notification channels (environment variables)
 
@@ -489,6 +490,33 @@ whether one is configured.
 
 State-changing requests (`POST`/`PUT`/`DELETE`) must include an
 `X-Requested-With` header and a JSON body, and are rate-limited per client IP.
+
+## Metrics
+
+`GET /metrics` (note: **not** under `/api`) serves a read-only
+Prometheus/OpenMetrics exposition in the text format
+(`Content-Type: text/plain; version=0.0.4`). It is hand-rendered straight from
+the database — it never triggers a check and never emits secrets. Point a
+Prometheus scrape job at `<prefix>/metrics`.
+
+Per-monitor gauges are labelled by `id` and `alias` (label values are escaped):
+
+| Metric | Meaning |
+|---|---|
+| `crl_monitor_up` | `1` if the monitor's last status was `Valid`, else `0`. |
+| `crl_monitor_last_check_age_seconds` | Seconds since the monitor was last checked. |
+| `crl_monitor_response_time_ms` | CRL download time (ms) observed on the last check. |
+| `crl_monitor_revoked_certificates` | Revoked entries in the latest captured CRL snapshot. |
+| `crl_monitor_next_update_seconds` | Seconds until the current CRL's `nextUpdate` (negative once overdue). |
+| `crl_monitor_consecutive_failures` | Current consecutive-failure streak. |
+
+Plus `crl_monitor_build_info{version="…"}` (constant `1`) and
+`crl_monitor_scrape_monitors_total` (number of monitors in the scrape).
+
+**Auth:** fail-closed. When authentication is active, `/metrics` requires a
+session like the rest of the API unless `CRL_METRICS_PUBLIC=true`, which permits
+anonymous scrapes (a Prometheus server cannot log in). In open mode it is
+anonymous like everything else.
 
 ## Data & backup
 
