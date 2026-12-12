@@ -1,9 +1,12 @@
 # Authentication
 
 CRL Monitor can require sign-in, via **OIDC single sign-on** (e.g. authentik) and
-a **local username/password fallback**. It has no roles or per-object ownership:
-**any authenticated user gets full access**. Access can optionally be narrowed to
-members of specific IdP groups (see [Group restriction](#optional-group-restriction)).
+a **local username/password fallback**. It has two **roles** — **admin**
+(full access) and **viewer** (read-only) — enforced server-side (see
+[Roles](#roles-rbac)). Read-only, non-interactive clients can authenticate with a
+**bearer API token** instead of a session (see [API tokens](#api-tokens)). Access
+can optionally be narrowed to members of specific IdP groups (see
+[Group restriction](#optional-group-restriction)).
 
 ## Default: fail closed
 
@@ -134,8 +137,70 @@ CRL_OIDC_ALLOWED_GROUPS=crl-operators,infra-admins
 The group names are matched **exactly** (case-sensitive) against the user's group
 claim (`CRL_OIDC_GROUP_CLAIM`, default `groups`; authentik's default `profile`
 scope already emits group names). A user in none of the listed groups is denied at
-the callback and is **not** provisioned. This app has no finer-grained roles — the
-allowlist is all-or-nothing access.
+the callback and is **not** provisioned. This is a login gate, independent of the
+admin/viewer [role](#roles-rbac) mapping below.
+
+## Roles (RBAC)
+
+Every account has a role:
+
+- **admin** — full access: create/update/delete monitors, enable/disable, run
+  checks, edit settings, maintenance windows and downtime history.
+- **viewer** — **read-only**: every `GET` works, but any state-changing request
+  (`POST`/`PUT`/`DELETE`/`PATCH`) is refused with **HTTP 403**.
+
+Enforcement is **server-side and authoritative** — the UI merely hides controls a
+viewer can't use. It is **fail-closed**: a principal that is not explicitly an
+admin is treated as a viewer.
+
+**How roles are assigned:**
+
+- **Break-glass admin** — always an admin (the recovery path).
+- **OIDC users** — driven by `CRL_OIDC_ADMIN_GROUPS`, a comma-separated list of
+  group names whose members are provisioned as admins:
+
+  ```ini
+  CRL_OIDC_ADMIN_GROUPS=crl-admins
+  ```
+
+  Matched exactly against the same group claim as the login allowlist. A user in
+  none of the admin groups is a **viewer** (fail-closed). When the list is
+  configured the role is re-evaluated **on every login**, so moving a user in or
+  out of the group at the IdP takes effect at their next sign-in. When the list
+  is **empty**, the IdP does not drive roles: existing users keep their stored
+  role and newly provisioned OIDC users default to **viewer**.
+- **Open mode** (`CRL_ALLOW_OPEN_MODE=true`) — no auth, so the single anonymous
+  principal is a full admin, exactly as before.
+
+> **Upgrade note.** On an existing database, all accounts that predate roles are
+> backfilled to **admin** once, preserving today's behavior. Narrow access by
+> setting `CRL_OIDC_ADMIN_GROUPS` (OIDC users are then re-evaluated at next login)
+> — the break-glass admin always remains an admin.
+
+## API tokens
+
+For read-only, non-interactive clients (dashboards, scrapers, scripts) you can
+issue **bearer API tokens** instead of sharing a session. A token grants
+**`GET`-only** access to the JSON API — any mutating method is refused with
+**HTTP 403**, so a token can never change anything, regardless of role.
+
+Create and revoke tokens from the **API Tokens** button in the header (admin
+only). The plaintext token is shown **once** at creation and is never recoverable
+— only an **argon2id** hash of it is stored. Use it as a standard bearer header:
+
+```bash
+curl -H "Authorization: Bearer crlm_<id>_<secret>" \
+     https://crlmonitor.goodloe.xyz/api/monitors
+```
+
+Tokens have a name (for your own bookkeeping) and track their `last_used_at`.
+Revoke a token at any time; a revoked or unknown token is rejected with
+**HTTP 401**. Listings only ever show the name and a masked id — never the hash
+or the plaintext. Tokens are managed over the admin-only endpoints
+`GET/POST /api/tokens` and `POST /api/tokens/<id>/revoke`.
+
+> Treat an API token like a password: keep it in your secret store, never commit
+> it, and revoke it if exposed.
 
 ## Reverse proxy & HTTPS
 
@@ -179,8 +244,10 @@ a simple recovery path if you're ever locked out.
 | `CRL_OIDC_CLIENT_SECRET` | *(empty)* | OIDC client secret. |
 | `CRL_OIDC_SCOPES` | `openid email profile` | Requested scopes. |
 | `CRL_OIDC_GROUP_CLAIM` | `groups` | Token claim carrying group names. |
-| `CRL_OIDC_ALLOWED_GROUPS` | *(empty)* | Comma-separated group allowlist (empty = any IdP user). |
+| `CRL_OIDC_ALLOWED_GROUPS` | *(empty)* | Comma-separated login allowlist (empty = any IdP user). |
+| `CRL_OIDC_ADMIN_GROUPS` | *(empty)* | Comma-separated group(s) whose members become **admins**; everyone else is a read-only **viewer** (fail-closed). Empty = IdP does not drive roles (new OIDC users default to viewer). |
 | `CRL_PUBLIC_BASE_URL` | *(derived)* | Absolute external URL for building the OIDC callback. |
 
 All three of `CRL_OIDC_ISSUER`, `CRL_OIDC_CLIENT_ID`, `CRL_OIDC_CLIENT_SECRET` are
-required to enable OIDC. The `users` table is created automatically at startup.
+required to enable OIDC. The `users` and `api_tokens` tables are created
+automatically at startup.
