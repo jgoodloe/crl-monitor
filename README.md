@@ -295,7 +295,13 @@ from/to) and, optionally, specific monitors (none selected = all). Three views:
 - **All downtimes** — a single chronological list of every downtime across the
   selected monitors for the period.
 - **Maintenance windows** — define windows (per monitor or for all monitors)
-  whose time is **excluded** from uptime calculations.
+  whose time is **excluded** from uptime calculations. While a check falls
+  inside an active window (one scoped to that monitor, or a global window with
+  no monitor), the outbound **Uptime Kuma push is suppressed** — the check still
+  runs and its status/history are recorded as usual, but no heartbeat is sent,
+  so planned work doesn't trip the external alert. The suppressed push is shown
+  per monitor as *Uptime Kuma: suppressed (maintenance window)* and recorded as
+  a `maint` push outcome.
 
 Uptime is **time-weighted**: each status holds from its change until the next,
 and the percentage is up-time ÷ (up + down) over the window. Three options are
