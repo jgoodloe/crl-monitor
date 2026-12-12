@@ -121,6 +121,13 @@ days (**Settings → Keep CRL data for**; `0` keeps them indefinitely) and are
 viewable per monitor via the **CRL Data** button or the
 `GET /api/monitors/<id>/crl-data` endpoint.
 
+The per-check **response time** stored in those snapshots also powers a latency
+trend: the dashboard draws a small inline-SVG sparkline of each monitor's recent
+response times (in the Download column), and the raw series is available via
+`GET /api/monitors/<id>/response-times` (oldest-first). This reuses the same
+`crl_snapshots` history — no separate storage — so it is bounded by the same
+retention window.
+
 ## Configuration (environment variables)
 
 | Variable | Default | Description |
@@ -141,6 +148,28 @@ viewable per monitor via the **CRL Data** button or the
 | `RATE_LIMIT_MUTATE` | `60` | Per-IP create/update/delete/settings requests per minute (0 = off). |
 | `RATE_LIMIT_CHECK` | `20` | Per-IP on-demand check requests per minute (0 = off). |
 | `CRL_METRICS_PUBLIC` | `false` | Allow **unauthenticated** scrapes of the Prometheus [`/metrics`](#metrics) endpoint. Default fail-closed: when auth is active `/metrics` needs a session like the rest of the API. Set `true` so a Prometheus server (which cannot log in) can scrape it anonymously — only when the endpoint is reachable solely by trusted collectors. No effect in open mode, where every route is already anonymous. |
+
+### Notification channels (environment variables)
+
+All of these seed the initial DB defaults and are then editable in **Settings**
+(DB value wins over the env), *except* the two SMTP credentials, which are
+**secrets** read only from the environment — they are never stored in the DB,
+returned by the API, or logged.
+
+| Variable | Default | Secret? | Description |
+|---|---|---|---|
+| `CRL_ALERT_FAILURE_THRESHOLD` | `2` | no | Consecutive failing checks before a **down** alert fires (flap suppression). `1` alerts on the first failure. |
+| `CRL_EMAIL_ENABLED` | `false` | no | Enable the email (SMTP) channel. |
+| `CRL_SMTP_HOST` | *(empty)* | no | SMTP server host. Validated against the same egress/SSRF policy as outbound URLs. |
+| `CRL_SMTP_PORT` | `587` | no | SMTP server port. |
+| `CRL_SMTP_SECURITY` | `starttls` | no | Transport security: `starttls`, `smtps` (implicit TLS), or `none`. |
+| `CRL_SMTP_FROM` | *(empty)* | no | Envelope / header `From` address. |
+| `CRL_SMTP_TO` | *(empty)* | no | Comma-separated recipient addresses. |
+| `CRL_SMTP_TIMEOUT` | `10` | no | SMTP connection timeout (seconds). |
+| `CRL_SMTP_USERNAME` | *(empty)* | **yes** | SMTP auth username. **Env-only secret.** Omit to send without auth. |
+| `CRL_SMTP_PASSWORD` | *(empty)* | **yes** | SMTP auth password. **Env-only secret.** |
+| `CRL_WEBHOOK_ENABLED` | `false` | no | Enable the generic webhook channel. |
+| `CRL_WEBHOOK_URL` | *(empty)* | token-bearing | Webhook endpoint (POST JSON). May embed a token: stored **masked**, revealed only via a CSRF-guarded admin endpoint, never logged in full. |
 
 ## Security
 
@@ -168,7 +197,12 @@ of how access control is handled.
 - **Secrets.** The Uptime Kuma push URL embeds a token. It is stored in SQLite
   and never logged. The bulk list endpoint returns it **masked**, but the
   single-monitor detail view (used by the edit/clone form) returns it in full so
-  the operator can verify it — keep the app behind your reverse proxy.
+  the operator can verify it — keep the app behind your reverse proxy. The
+  **webhook URL** is handled the same way: stored masked and revealed only via a
+  CSRF-guarded admin endpoint, never logged in full. The **SMTP
+  username/password** are stronger secrets still: they are read only from the
+  environment (`CRL_SMTP_USERNAME` / `CRL_SMTP_PASSWORD`), never persisted to the
+  database, never returned by the API, and never logged.
 - **Error messages.** Network/parse errors are returned to clients as generic,
   category-level messages (full detail is logged server-side) so they can't be
   used as an SSRF reconnaissance oracle.
@@ -185,8 +219,15 @@ username/password** fallback. Users are identified by the stable OIDC `sub` clai
 (never email); local passwords are hashed with **argon2id**; the app issues its
 own signed, `HttpOnly` session cookie (the browser never holds the IdP's tokens).
 
-There are no roles — **any authenticated user gets full access** — with an optional
-IdP-group allowlist to narrow who may sign in.
+Two **roles** are enforced server-side: **admin** (full access) and **viewer**
+(read-only — every `GET` works, but any state-changing request returns HTTP 403).
+OIDC group membership maps to admin via `CRL_OIDC_ADMIN_GROUPS` (fail-closed to
+viewer); an optional IdP-group allowlist narrows who may sign in at all.
+
+Non-interactive read-only clients can authenticate with a **bearer API token**
+(`Authorization: Bearer crlm_<id>_<secret>`) instead of a session — `GET`-only, so
+a token can never change anything. Admins mint and revoke tokens from the **API
+Tokens** button; the plaintext is shown once and only its argon2 hash is stored.
 
 **Fail-closed:** auth is off by default, and with no auth configured the app
 **refuses to start** unless `CRL_ALLOW_OPEN_MODE=true` is set (for an isolated,
@@ -289,7 +330,13 @@ from/to) and, optionally, specific monitors (none selected = all). Three views:
 - **All downtimes** — a single chronological list of every downtime across the
   selected monitors for the period.
 - **Maintenance windows** — define windows (per monitor or for all monitors)
-  whose time is **excluded** from uptime calculations.
+  whose time is **excluded** from uptime calculations. While a check falls
+  inside an active window (one scoped to that monitor, or a global window with
+  no monitor), the outbound **Uptime Kuma push is suppressed** — the check still
+  runs and its status/history are recorded as usual, but no heartbeat is sent,
+  so planned work doesn't trip the external alert. The suppressed push is shown
+  per monitor as *Uptime Kuma: suppressed (maintenance window)* and recorded as
+  a `maint` push outcome.
 
 Uptime is **time-weighted**: each status holds from its change until the next,
 and the percentage is up-time ÷ (up + down) over the window. Three options are
@@ -305,6 +352,39 @@ chosen *at report time*:
 Individually **excluded** outages (via each downtime's Exclude button) are
 dropped from the calculation regardless of the options above and are flagged
 in the list; the excluded time is surfaced in the per-monitor breakdown.
+
+## Notifications
+
+Besides the Uptime Kuma heartbeat, the app has two **native** alert channels,
+both configured in **Settings** (seeded from the `CRL_*` env vars in the
+[notification table](#notification-channels-environment-variables)):
+
+- **Email (SMTP).** STARTTLS, implicit-TLS (SMTPS) or plain transport, with
+  configurable host/port/from/to/timeout. The SMTP host is validated against the
+  same SSRF/egress policy as every other outbound connection before the socket
+  is opened. SMTP **username/password are env-only secrets** — set
+  `CRL_SMTP_USERNAME` / `CRL_SMTP_PASSWORD` in the environment; they are never
+  stored in the database, returned by the API, or written to the logs.
+- **Webhook.** POSTs a small JSON payload
+  (`event`, `monitor_id`, `alias`, `status`, `message`, `crl_uri`, `timestamp`)
+  through the same validated, IP-pinned outbound path as CRL/Kuma fetches, so it
+  cannot be pointed at internal/blocked addresses. The webhook URL may carry a
+  token, so it is stored **masked**; the full value is shown only via a
+  CSRF-guarded reveal endpoint and is never logged in full.
+
+Alerts fire on status **transitions**, not on every check:
+
+- A **down** alert is sent only once the failing streak reaches
+  `CRL_ALERT_FAILURE_THRESHOLD` consecutive failing checks (flap suppression);
+  intermediate flaps below the threshold send nothing.
+- A **recovered** alert is sent once when the monitor returns to Valid.
+- During an active **maintenance window** the alert state machine is *held* and
+  no notification is sent, so planned work can't raise a false alarm — the same
+  behaviour as the suppressed Uptime Kuma push.
+
+Each channel is **fail-closed**: if it is disabled or not fully configured it is
+simply a no-op. Use the **Send test** button in Settings to exercise every
+configured channel.
 
 ## Selectable verification tests
 
@@ -337,19 +417,26 @@ recorded but no longer flips the monitor to an error.
 | **Issuing Distribution Point** | The CRL's `issuingDistributionPoint` scope is consistent with the certificate (user/CA/attribute-cert scope) and the fetched URL. An absent IDP passes (the extension is optional). Off by default. |
 | **Delta CRL** | Follows the **Freshest CRL** pointer, fetches and verifies the delta CRL (Delta CRL Indicator + signature), and applies its entries over the base when determining revocation. Passes when no delta is referenced. Off by default. |
 | **Response-time threshold** | The CRL download round-trip is under a configurable limit (ms). Off by default. |
+| **Monitored certificate expiry** | The monitored certificate's own `notAfter` (read via the tz-aware accessor). **Warns** while it expires within `CRL_CERT_EXPIRY_WARN_DAYS` (default 30) and **fails** once it has expired; the message reports the days remaining (or days overdue). A warning does not fail the monitor's overall status; an expired certificate does. Off by default. |
+| **Issuer certificate expiry** | The same check applied to the issuer certificate — warn as it approaches `notAfter`, fail once expired. Off by default. |
+
+The expiry warning window is set globally by the `CRL_CERT_EXPIRY_WARN_DAYS`
+environment variable (default `30`) and can be overridden at runtime via the
+`cert_expiry_warn_days` setting (DB-over-env, like the other defaults).
 
 Selection works at two levels:
 
 - **Global default** (Settings → *Default verification tests*) applies to every
   monitor that doesn't override it. Stored in the `default_tests` setting. The
   default set is everything *except* **CRL Number**, **Signature algorithm
-  strength**, **Issuing Distribution Point**, **Delta CRL**, and
-  **Response-time threshold**, which are opt-in.
+  strength**, **Issuing Distribution Point**, **Delta CRL**,
+  **Response-time threshold**, **Monitored certificate expiry**, and
+  **Issuer certificate expiry**, which are opt-in.
 - **Per monitor** (Add/Edit → *Verification tests*) either inherits the global
   default or pins its own set.
 
 The dashboard shows a coloured pill per test on each monitor's row (green =
-pass, red = fail, grey = skipped), and the overall status reflects only the
+pass, amber = warn, red = fail, grey = skipped), and the overall status reflects only the
 tests you enabled — e.g. disabling **Certificate revocation status** means a
 revoked cert won't flip the monitor to `Revoked`. These per-check pills can be
 hidden globally with **Settings → Show the tests that were run** (the
@@ -370,11 +457,14 @@ All endpoints are under `<prefix>/api`:
 | GET | `/api/monitors/{id}` | Get one monitor (includes PEM). |
 | PUT | `/api/monitors/{id}` | Update a monitor. |
 | DELETE | `/api/monitors/{id}` | Delete a monitor. |
+| GET | `/api/monitors/export` | **Admin:** download all monitor config as portable JSON (no secrets). |
+| POST | `/api/monitors/import` | **Admin:** upsert monitors from that JSON (keyed by `cert_alias`). |
 | POST | `/api/monitors/{id}/check` | Run a check now. |
 | POST | `/api/monitors/{id}/enable` | Enable the monitor (audited). |
 | POST | `/api/monitors/{id}/disable` | Disable the monitor (audited). |
 | GET | `/api/monitors/{id}/history?limit=N` | Status-change history (with `id` + `comment`). |
 | GET | `/api/monitors/{id}/crl-data?limit=N` | Captured CRL-metadata snapshots over time (newest first). |
+| GET | `/api/monitors/{id}/response-times?limit=N` | Recent per-check response-time samples (`{timestamp, response_ms, status}`), oldest-first; feeds the dashboard latency sparkline. |
 | GET | `/api/monitors/{id}/audit` | Enable/disable/create audit log. |
 | PUT | `/api/history/{id}` | Set/clear the comment on a status-change row. |
 | PUT | `/api/history/{id}/exclude` | Exclude/re-include that outage from uptime (`{"excluded": bool}`). |
@@ -436,6 +526,62 @@ with:
 ```bash
 docker compose exec crl-monitor sh -c "cat /data/crl_monitor.db" > backup.db
 ```
+
+### Config import / export
+
+The **Settings** dialog (and the `GET /api/monitors/export` /
+`POST /api/monitors/import` endpoints) let an admin snapshot and restore every
+monitor's **configuration** as portable JSON — handy for backup, review in git,
+or migrating between instances.
+
+The export document looks like:
+
+```json
+{
+  "format": "crl-monitor-config",
+  "version": 1,
+  "app_version": "1.x.y",
+  "exported_at": "2026-01-01T00:00:00+00:00",
+  "monitors": [
+    {
+      "cert_alias": "example",
+      "cert_pem": "-----BEGIN CERTIFICATE-----\n…",
+      "issuer_pem": "-----BEGIN CERTIFICATE-----\n…",
+      "crl_uri": "http://crl.example/ca.crl",
+      "frequency_min": 60,
+      "enabled": true,
+      "tests": ["cert_status", "crl_signature"],
+      "response_time_ms": null,
+      "schedule_mode": null,
+      "safety_window_min": null,
+      "retry_min": null,
+      "uptime_kuma_url_set": true
+    }
+  ],
+  "settings": { "...non-secret global settings..." }
+}
+```
+
+What is **not** exported: internal database ids, all runtime/measurement state
+(status, last run, failure counters, last CRL number, …), and **any secret**.
+In particular the **Uptime Kuma push URL embeds a secret token**, so its value
+is never exported — only the boolean `uptime_kuma_url_set` tells you one was
+configured, and you must re-enter it after an import. Auth credentials and the
+session secret are environment-only and never touch the database or an export.
+The global `settings` block is included for reference only; **import ignores it
+and only upserts monitors**.
+
+Import validates every record the same way the create form does and **upserts
+idempotently keyed by `cert_alias`** (update if the alias already exists, else
+create). A malformed record is reported as `failed` with a reason and does
+**not** abort the batch — the response is a per-record result list plus
+`created` / `updated` / `failed` counts. It accepts either an export document
+or a bare JSON array of monitor objects.
+
+> **Access control.** Import/export are gated to administrators (the user
+> `is_admin` flag; in open/single-user mode the implicit anonymous principal is
+> an admin). The app has no full role model yet — when RBAC lands, the
+> `_require_admin()` helper is the single place that tightens this.
 
 ## Tests
 
