@@ -201,6 +201,35 @@ returned by the API, or logged.
 | `CRL_WEBHOOK_ENABLED` | `false` | no | Enable the generic webhook channel. |
 | `CRL_WEBHOOK_URL` | *(empty)* | token-bearing | Webhook endpoint (POST JSON). May embed a token: stored **masked**, revealed only via a CSRF-guarded admin endpoint, never logged in full. |
 
+## Upgrading
+
+The container runs the app as the unprivileged user **uid/gid `10001`**. Its
+data directory (`$DATA_DIR`, default `/data`) must be writable by that user.
+
+- **Fresh deployments** — nothing to do; the volume is created with the right
+  ownership.
+- **Existing deployments that bind-mount a host directory** created by an older
+  **root**-running image (v1.3.x and earlier) — the directory is root-owned and
+  uid 10001 can't write it. As of **v1.4.1** the entrypoint **migrates this
+  automatically**: start the container normally (as root — i.e. no `user:` in
+  compose and no `--user` flag) and it will `chown` the data directory to
+  `10001:10001` on boot, then drop to uid 10001 to run the app. No manual step
+  is needed.
+  - If the data directory is on a genuinely **read-only** mount, or the chown
+    can't be applied (e.g. root-squashed NFS), the container logs one error
+    naming the exact fix and exits — it does **not** crash-loop. Apply it on the
+    host: `chown -R 10001:10001 <the directory you mount to $DATA_DIR>`.
+  - If you pin the container to a **non-root** user yourself (e.g. Kubernetes
+    `securityContext.runAsUser: 10001`), pre-`chown` the volume to `10001:10001`;
+    the entrypoint can't migrate it in that case and will exit with the same
+    clear error if it isn't writable.
+
+> **Note on v1.4.0:** that release made the container non-root but did **not**
+> auto-migrate, so deployments bind-mounting an old root-owned directory
+> crash-looped on a read-only database. Upgrade straight to **v1.4.1**, which
+> fixes this. If you already worked around it with a manual `chown`, no further
+> action is needed.
+
 ## Security
 
 This app has **built-in authentication** (OIDC SSO + a local admin fallback) —
@@ -241,13 +270,13 @@ of how access control is handled.
 - **Direct exposure.** `docker-compose.yml` binds to `127.0.0.1`. If you expose
   the container directly, set `TRUSTED_PROXY_HOPS=0` so clients can't spoof
   `X-Forwarded-*` headers.
-- **Non-root container.** The image runs as a dedicated unprivileged user
-  (`appuser`, uid `10001`), not root, so a code-execution bug while parsing
+- **Non-root container.** The app runs as a dedicated unprivileged user
+  (`appuser`, uid/gid `10001`), not root, so a code-execution bug while parsing
   untrusted CRL data can't immediately yield root in the container. Port `8080`
-  is unprivileged and the only runtime write is `/data`. **Upgrading an existing
-  deployment:** a pre-existing `crl_data` volume holds root-owned files — run
-  `docker compose run --rm --user root crl-monitor chown -R 10001:10001 /data`
-  once before starting the new container. Fresh deployments need no action.
+  is unprivileged and the only runtime write is `/data`. Privileges are dropped
+  by `docker-entrypoint.sh` at startup (see [Upgrading](#upgrading)), so a data
+  directory left root-owned by an older image is migrated automatically rather
+  than causing a crash-loop.
 - **HTTP security headers.** Every response carries a set of defence-in-depth
   headers: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
   `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, a

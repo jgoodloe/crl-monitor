@@ -6,7 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with a `v` prefix (e.g. `v1.2.0`).
 
-## [v1.4.0] - 2026-12-13
+## [Unreleased]
+
+### Fixed
+- **Container no longer crash-loops on a data dir left root-owned by an older
+  image** (regression from #25 in v1.4.0). When the image went non-root
+  (`USER 10001`), existing deployments that bind-mount a host data directory
+  created by the previous root-running image could not write their SQLite
+  database (`attempt to write a readonly database`), so the worker failed to
+  boot and the container restarted indefinitely. The image now drops privileges
+  via a small `docker-entrypoint.sh` (Postgres-style) instead of a static
+  `USER` directive:
+  - started as root, it **migrates** ownership of `$DATA_DIR` (and the DB) to
+    `10001:10001` when needed, then drops to uid 10001 with `setpriv` before
+    exec'ing gunicorn — so old root-owned volumes fix themselves automatically;
+  - if the data dir still isn't writable (e.g. a genuinely read-only mount), it
+    logs **one** actionable error naming the exact `chown` and **exits non-zero**
+    instead of crash-looping with an opaque "Worker failed to boot";
+  - a container started with an explicit non-root user (e.g. Kubernetes
+    `runAsUser: 10001`) is detected, skips the migration it can't perform, and
+    verifies writability in place.
+  The app still runs as the unprivileged uid 10001; only the brief entrypoint
+  prologue runs as root. The user is now created with a **matching uid and gid**
+  (`10001:10001`) — the earlier build left the gid at an unrelated default.
+  Operators who already applied the manual `chown` from the v1.4.0 notes need do
+  nothing further.
 
 ### Added
 - **CRL failure classification with class-aware retry** (#16). CRL check
