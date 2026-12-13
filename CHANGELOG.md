@@ -32,6 +32,8 @@ with a `v` prefix (e.g. `v1.2.0`).
   Operators who already applied the manual `chown` from the v1.4.0 notes need do
   nothing further.
 
+## [v1.4.0] - 2026-12-13
+
 ### Added
 - **CRL failure classification with class-aware retry** (#16). CRL check
   failures are now classified as **permanent** (malformed, unparseable, bad
