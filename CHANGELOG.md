@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with a `v` prefix (e.g. `v1.2.0`).
 
+## [Unreleased]
+
+### Changed
+- **Container runs as a non-root user** (#25). The image now creates a
+  dedicated `appuser` (uid `10001`) and switches to it with a `USER` directive;
+  the Flask app, the background scheduler, and every parse of remote/untrusted
+  CRL data now run as uid `10001` instead of root. `/data` is created and
+  `chown`ed to the user before the `VOLUME` declaration so freshly-created named
+  volumes inherit non-root ownership. Nothing in the app needs root — port
+  `8080` is unprivileged and the only runtime write is the SQLite database under
+  `/data` — so this is a pure blast-radius reduction. Application code under
+  `/app` stays root-owned and read-only to the runtime user.
+  - **Upgrade note:** an *existing* named volume (e.g. `crl_data`) still holds
+    root-owned files, which uid `10001` cannot write. Fix ownership once before
+    starting the upgraded container:
+    `docker compose run --rm --user root crl-monitor chown -R 10001:10001 /data`
+    (or, without compose: `docker run --rm -v crl_data:/data busybox chown -R
+    10001:10001 /data`). Fresh deployments need no action.
+
 ## [v1.3.1] - 2026-12-12
 
 ### Security

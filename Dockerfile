@@ -30,9 +30,22 @@ RUN pip install --no-cache-dir --upgrade "pip" "setuptools>=78.1.1" "wheel" \
 
 COPY app/ ./app/
 
-# Persistent SQLite data lives here.
-RUN mkdir -p /data
+# Drop privileges: run as a dedicated unprivileged user instead of root.
+# Nothing in the app needs root — it binds the unprivileged port 8080 and the
+# only path it writes at runtime is /data (the SQLite database). Running the
+# web app, the scheduler, and every parse of remote/untrusted CRL data as a
+# non-root uid keeps a code-execution bug in the parsing stack from yielding
+# root inside the container. The application code under /app stays root-owned
+# and therefore read-only to the runtime user.
+#
+# /data is created and handed to appuser BEFORE the VOLUME declaration so that
+# a freshly-created named volume inherits appuser ownership (Docker seeds a new
+# named volume from the image path, ownership included).
+RUN useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin appuser \
+    && mkdir -p /data \
+    && chown -R 10001:10001 /data
 VOLUME ["/data"]
+USER 10001
 
 EXPOSE 8080
 
