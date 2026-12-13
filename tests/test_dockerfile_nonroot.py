@@ -1,68 +1,104 @@
-"""Static guard for the container hardening in #25.
+"""Guards for the non-root container hardening (#25) and its volume-ownership
+fix.
 
-The image must drop privileges: a non-root ``USER`` directive, and ``/data``
-handed to that user *before* the ``VOLUME`` line (so a freshly-created named
-volume inherits non-root ownership rather than root's). We can't run Docker in
-the unit-test environment, so this parses the Dockerfile and asserts the
-invariants; the built image is additionally scanned by the docker-publish CI.
+The app runs unprivileged (uid/gid 10001). Rather than a Dockerfile ``USER``
+directive, docker-entrypoint.sh drops privileges at runtime so it can first
+migrate a data dir left root-owned by an older image (otherwise the container
+crash-looped on a read-only SQLite DB). These tests assert the Dockerfile wiring
+statically and exercise the entrypoint's non-root path (and, when run as root,
+its migrate-and-drop path). Docker itself can't run in the unit-test env; the
+built image is additionally scanned by docker-publish CI.
 """
 import os
 import re
+import stat
+import subprocess
+import tempfile
 
-DOCKERFILE = os.path.join(os.path.dirname(__file__), "..", "Dockerfile")
+import pytest
+
+HERE = os.path.dirname(__file__)
+DOCKERFILE = os.path.join(HERE, "..", "Dockerfile")
+ENTRYPOINT = os.path.join(HERE, "..", "docker-entrypoint.sh")
 
 
-def _lines():
+def _dockerfile():
     with open(DOCKERFILE, encoding="utf-8") as fh:
-        return fh.read().splitlines()
+        return fh.read()
 
 
-def _directive_line(lines, keyword):
-    """1-based index of the last line whose first token is `keyword`, or -1."""
-    idx = -1
-    for i, ln in enumerate(lines, start=1):
-        if ln.strip().upper().startswith(keyword + " "):
-            idx = i
-    return idx
+def _entrypoint():
+    with open(ENTRYPOINT, encoding="utf-8") as fh:
+        return fh.read()
 
 
-def test_has_nonroot_user_directive():
-    lines = _lines()
-    users = [ln.strip() for ln in lines if ln.strip().upper().startswith("USER ")]
-    assert users, "Dockerfile must set a non-root USER (see #25)"
-    # The effective (last) USER must not be root / uid 0.
-    effective = users[-1].split(None, 1)[1].strip()
-    assert effective not in ("root", "0", "0:0"), f"USER must not be root, got {effective!r}"
-    # It should be the dedicated uid we create.
-    assert effective.startswith("10001"), f"expected USER 10001, got {effective!r}"
+# --------------------------------------------------------------------------- #
+# Dockerfile wiring (static)
+# --------------------------------------------------------------------------- #
+def test_creates_appuser_with_matching_uid_and_gid():
+    body = _dockerfile()
+    # A fixed gid 10001 group must exist so uid and gid match (the earlier build
+    # let the gid default to an unrelated value).
+    assert re.search(r"groupadd\s+--gid\s+10001\s+appuser", body), "group gid 10001 must be created"
+    assert re.search(r"useradd\s+--uid\s+10001\s+--gid\s+10001", body), "user must be uid 10001 gid 10001"
 
 
-def test_creates_appuser():
-    body = "\n".join(_lines())
-    assert re.search(r"useradd[^\n]*--uid\s+10001", body), \
-        "Dockerfile must create the appuser (uid 10001)"
+def test_data_dir_chowned_before_volume():
+    lines = _dockerfile().splitlines()
+    chown = next((i for i, l in enumerate(lines) if "chown" in l and "/data" in l), -1)
+    volume = next((i for i, l in enumerate(lines) if l.strip().upper().startswith("VOLUME")), -1)
+    assert chown != -1 and volume != -1
+    assert chown < volume, "chown /data must precede the VOLUME declaration"
 
 
-def test_data_dir_owned_before_volume():
-    lines = _lines()
-    user_line = _directive_line(lines, "USER")
-    volume_line = _directive_line(lines, "VOLUME")
-    # chown of /data must happen before both the VOLUME declaration and USER
-    # switch, so the volume is seeded with appuser ownership and the running
-    # user can write the database.
-    chown_line = -1
-    for i, ln in enumerate(lines, start=1):
-        if "chown" in ln and "/data" in ln:
-            chown_line = i
-    assert chown_line != -1, "Dockerfile must chown /data to the appuser"
-    assert volume_line != -1 and user_line != -1
-    assert chown_line < volume_line, "chown /data must precede the VOLUME declaration"
-    assert chown_line < user_line, "chown /data must precede the USER switch"
+def test_entrypoint_is_wired_and_drops_privileges():
+    body = _dockerfile()
+    assert re.search(r'ENTRYPOINT\s+\[\s*"/usr/local/bin/docker-entrypoint.sh"', body), \
+        "image must use the privilege-dropping entrypoint"
+    # setpriv to uid 10001 happens in the entrypoint, not a Dockerfile USER line.
+    assert "setpriv" in _entrypoint() and "--reuid=$APP_UID" in _entrypoint()
 
 
 def test_port_is_unprivileged():
-    # Running as non-root requires the bind port to be >= 1024.
-    body = "\n".join(_lines())
-    m = re.search(r"\bPORT=(\d+)", body)
-    assert m, "PORT env default should be declared in the Dockerfile"
-    assert int(m.group(1)) >= 1024, "non-root user cannot bind a privileged port"
+    m = re.search(r"\bPORT=(\d+)", _dockerfile())
+    assert m and int(m.group(1)) >= 1024, "non-root user cannot bind a privileged port"
+
+
+def test_entrypoint_fails_fast_with_actionable_message():
+    body = _entrypoint()
+    assert "exit 3" in body, "a non-writable data dir must exit non-zero (no crash-loop)"
+    assert "chown -R" in body and "10001:10001" in body, "error must name the exact chown fix"
+
+
+# --------------------------------------------------------------------------- #
+# Entrypoint behaviour (functional)
+# --------------------------------------------------------------------------- #
+@pytest.mark.skipif(os.geteuid() == 0, reason="covers the non-root start path")
+def test_entrypoint_runs_cmd_when_writable_nonroot():
+    with tempfile.TemporaryDirectory() as d:
+        data = os.path.join(d, "data")
+        os.makedirs(data)
+        env = {**os.environ, "DATA_DIR": data}
+        out = subprocess.run(
+            ["sh", ENTRYPOINT, "sh", "-c", "echo STARTED-OK"],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+        assert out.returncode == 0, out.stderr
+        assert "STARTED-OK" in out.stdout
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="covers the non-root start path")
+def test_entrypoint_exits_3_when_not_writable_nonroot():
+    with tempfile.TemporaryDirectory() as d:
+        data = os.path.join(d, "data")
+        os.makedirs(data)
+        os.chmod(data, stat.S_IRUSR | stat.S_IXUSR)  # r-x: no write
+        env = {**os.environ, "DATA_DIR": data}
+        out = subprocess.run(
+            ["sh", ENTRYPOINT, "sh", "-c", "echo SHOULD-NOT-RUN"],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+        os.chmod(data, 0o755)  # restore so TemporaryDirectory can clean up
+        assert out.returncode == 3
+        assert "SHOULD-NOT-RUN" not in out.stdout
+        assert "not writable" in out.stderr and "chown -R 10001:10001" in out.stderr

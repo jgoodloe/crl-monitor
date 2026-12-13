@@ -29,30 +29,42 @@ RUN pip install --no-cache-dir --upgrade "pip" "setuptools>=78.1.1" "wheel" \
     && pip install --no-cache-dir -r requirements.txt
 
 COPY app/ ./app/
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-# Drop privileges: run as a dedicated unprivileged user instead of root.
-# Nothing in the app needs root — it binds the unprivileged port 8080 and the
-# only path it writes at runtime is /data (the SQLite database). Running the
-# web app, the scheduler, and every parse of remote/untrusted CRL data as a
-# non-root uid keeps a code-execution bug in the parsing stack from yielding
-# root inside the container. The application code under /app stays root-owned
-# and therefore read-only to the runtime user.
+# Run as a dedicated unprivileged user rather than root. Nothing in the app
+# needs root — it binds the unprivileged port 8080 and the only path it writes
+# at runtime is /data (the SQLite database) — so running the web app, the
+# scheduler, and every parse of remote/untrusted CRL data as a non-root uid
+# keeps a code-execution bug in the parsing stack from yielding root. The
+# application code under /app stays root-owned, read-only to the runtime user.
 #
-# /data is created and handed to appuser BEFORE the VOLUME declaration so that
-# a freshly-created named volume inherits appuser ownership (Docker seeds a new
-# named volume from the image path, ownership included).
-RUN useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin appuser \
+# The user is created with a FIXED uid AND gid (10001:10001) so the two match
+# what operators chown data volumes to (an earlier build let the gid default to
+# an unrelated value, which was confusing). /data is chowned before the VOLUME
+# line so a freshly-created named volume inherits appuser ownership.
+#
+# Privilege-dropping is done at runtime by docker-entrypoint.sh (Postgres-style)
+# rather than a Dockerfile USER directive: the entrypoint starts as root only to
+# migrate/verify the data dir — so a volume left root-owned by an older,
+# root-running image is fixed automatically instead of crash-looping on a
+# read-only database — then drops to 10001 via setpriv before exec'ing the app.
+# (A container started with an explicit non-root user still works: the entrypoint
+# detects it, skips the migration it can't do, and verifies writability instead.)
+RUN groupadd --gid 10001 appuser \
+    && useradd --uid 10001 --gid 10001 --system --home-dir /data --shell /usr/sbin/nologin appuser \
     && mkdir -p /data \
-    && chown -R 10001:10001 /data
+    && chown -R 10001:10001 /data \
+    && chmod +x /usr/local/bin/docker-entrypoint.sh
 VOLUME ["/data"]
-USER 10001
 
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
     CMD curl -fsS "http://localhost:${PORT}${URL_PREFIX:-}/api/status" || exit 1
 
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 # Single gunicorn worker so the in-process scheduler runs exactly once.
 # The work is I/O-bound (network CRL downloads), so threads give plenty of
-# concurrency for a handful of monitors + the web UI.
+# concurrency for a handful of monitors + the web UI. The entrypoint execs this
+# after dropping to uid 10001.
 CMD ["sh", "-c", "gunicorn --chdir app --workers 1 --threads 8 --timeout 120 --bind 0.0.0.0:${PORT} app:app"]
