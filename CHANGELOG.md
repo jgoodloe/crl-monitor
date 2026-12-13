@@ -8,6 +8,42 @@ with a `v` prefix (e.g. `v1.2.0`).
 
 ## [Unreleased]
 
+### Added
+- **CRL failure classification with class-aware retry** (#16). CRL check
+  failures are now classified as **permanent** (malformed, unparseable, bad
+  signature, issuer mismatch, misconfigured or invalid URL, or a reachable
+  endpoint returning a 4xx), **temporary** (endpoint unreachable, timeout, DNS,
+  connection refused, or an HTTP 5xx/429), or **stale** (reachable and
+  authenticated but past the CRL's own `nextUpdate`). Previously every failure
+  collapsed to a single `Error` and was retried identically. Now:
+  - **Permanent** failures are **not fast-retried** — they fall back to the
+    normal schedule and are logged once, so a wrong URL or forged CRL isn't
+    hammered; a config fix or a newly published valid CRL clears them.
+  - **Temporary** failures keep the bounded exponential backoff, and every
+    retry interval now gets **±jitter** (`CRL_RETRY_JITTER`, default 15%) so a
+    shared distribution point going down doesn't resynchronize all monitors
+    onto the same tick.
+  - **Sparse-availability**: after `CRL_SPARSE_FAILURE_THRESHOLD` (default 5)
+    consecutive temporary failures a source is treated as seldom-online — the
+    retry cap widens to `CRL_SPARSE_RETRY_MAX_MIN` (default 24 h) so it's polled
+    at a slow cadence instead of being hammered or given up on.
+  - **Stale grace** (`CRL_STALE_GRACE_MIN`, default `0` = off): while a CRL is
+    reachable and authentic but merely late, the monitor keeps its
+    last-known-good status and re-checks sooner, escalating to a failure only
+    once the CRL is overdue by more than the grace window.
+  The failure category is derived internally (including the HTTP status code)
+  for retry policy and logging; the client-facing message stays category-level
+  so it can't be used as an SSRF reconnaissance oracle.
+- **Retry failed Uptime Kuma pushes** (#15). A heartbeat push that fails
+  transiently — a network error, or an HTTP 5xx/429 from the push endpoint — is
+  now retried up to `CRL_KUMA_PUSH_RETRIES` extra times (default 2) with a
+  short, jittered exponential backoff whose cumulative sleep is capped at
+  `CRL_KUMA_PUSH_MAX_WAIT` seconds, so the single serial scheduler thread is
+  never stalled for long. A blocked (egress-policy) push and a 4xx other than
+  429 are terminal and never retried. The final outcome is still surfaced in the
+  UI / check response and logged. Set `CRL_KUMA_PUSH_RETRIES=0` to restore the
+  previous single-attempt behaviour.
+
 ### Changed
 - **Container runs as a non-root user** (#25). The image now creates a
   dedicated `appuser` (uid `10001`) and switches to it with a `USER` directive;

@@ -110,6 +110,29 @@ successful check. The retry interval is configurable globally and per monitor
 (`0` disables it, falling back to the normal schedule); backoff and its cap are
 global.
 
+Failures are **classified** so each kind is handled appropriately rather than
+retried identically:
+
+- **Permanent** (malformed/unparseable CRL, bad signature, issuer mismatch,
+  invalid URL, or a reachable endpoint returning a 4xx) — **not** fast-retried;
+  the monitor falls back to its normal schedule and logs the reason once. A
+  configuration fix or a newly published valid CRL clears it.
+- **Temporary** (unreachable, timeout, DNS failure, connection refused, HTTP
+  5xx/429) — retried with the backoff above, now with **±jitter**
+  (`CRL_RETRY_JITTER`) so many monitors failing at once don't resynchronize onto
+  the same tick. After `CRL_SPARSE_FAILURE_THRESHOLD` consecutive temporary
+  failures the source is treated as **seldom-online**: the retry cap widens to
+  `CRL_SPARSE_RETRY_MAX_MIN` so it keeps being polled at a slow cadence instead
+  of being hammered or given up on.
+- **Stale** (reachable and authenticated, but past the CRL's own `nextUpdate`) —
+  with `CRL_STALE_GRACE_MIN > 0` the monitor keeps its **last-known-good** status
+  and re-checks sooner, escalating to a failure only once the CRL is overdue by
+  more than the grace window. Default `0` fails immediately, as before.
+
+The failure category (including the HTTP status code) is used only internally
+for retry policy and logging — client-facing error messages stay
+category-level, so they can't be used as an SSRF reconnaissance oracle.
+
 ### CRL data retention
 
 On every check the monitor captures a snapshot of the CRL's metadata: the
@@ -137,6 +160,13 @@ retention window.
 | `SCHEDULER_INTERVAL` | `30` | How often (seconds) the scheduler looks for due checks. |
 | `CRL_TIMEOUT` | `30` | Per-request CRL HTTP timeout (seconds). |
 | `MAX_CRL_BYTES` | `16777216` | Default maximum CRL download size (bytes). Larger CRLs are rejected. Overridable at runtime in **Settings** (e.g. raise it for large US-government CRLs). |
+| `CRL_RETRY_JITTER` | `0.15` | ±fraction of jitter applied to every failure-retry interval (`0` disables). Spreads simultaneous failures across ticks. |
+| `CRL_SPARSE_FAILURE_THRESHOLD` | `5` | Consecutive **temporary** failures after which a source is treated as seldom-online and its retry cap widens (`0` disables). |
+| `CRL_SPARSE_RETRY_MAX_MIN` | `1440` | Widened retry cap (minutes) for a seldom-online source. |
+| `CRL_STALE_GRACE_MIN` | `0` | Grace (minutes) to keep the last-known-good status for a reachable, authentic but **stale** CRL before failing. `0` fails immediately. |
+| `CRL_KUMA_PUSH_RETRIES` | `2` | Extra Uptime Kuma push attempts on a transient failure (network error / HTTP 5xx/429). `0` = single attempt. |
+| `CRL_KUMA_PUSH_BACKOFF` | `0.5` | Base seconds for the jittered push-retry backoff. |
+| `CRL_KUMA_PUSH_MAX_WAIT` | `4` | Hard cap (seconds) on cumulative push-retry sleep, so the scheduler isn't stalled. |
 | `HISTORY_LIMIT` | `200` | Status-history rows retained per monitor. |
 | `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR`. |
 | `DATA_DIR` | `/data` | Where the SQLite DB is stored (mount a volume here). |
