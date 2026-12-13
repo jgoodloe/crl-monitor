@@ -23,6 +23,17 @@ services:
       CRL_TIMEOUT: "${CRL_TIMEOUT:-30}"
       # Maximum CRL download size (bytes); larger CRLs are rejected.
       MAX_CRL_BYTES: "${MAX_CRL_BYTES:-16777216}"
+      # Outbound resilience (#15/#16). Jitter on failure-retry intervals; sparse
+      # (seldom-online) handling after N consecutive temporary failures; grace
+      # for a stale-but-authentic CRL (0 = fail immediately); Uptime Kuma push
+      # retry on transient failures (0 = single attempt).
+      CRL_RETRY_JITTER: "${CRL_RETRY_JITTER:-0.15}"
+      CRL_SPARSE_FAILURE_THRESHOLD: "${CRL_SPARSE_FAILURE_THRESHOLD:-5}"
+      CRL_SPARSE_RETRY_MAX_MIN: "${CRL_SPARSE_RETRY_MAX_MIN:-1440}"
+      CRL_STALE_GRACE_MIN: "${CRL_STALE_GRACE_MIN:-0}"
+      CRL_KUMA_PUSH_RETRIES: "${CRL_KUMA_PUSH_RETRIES:-2}"
+      CRL_KUMA_PUSH_BACKOFF: "${CRL_KUMA_PUSH_BACKOFF:-0.5}"
+      CRL_KUMA_PUSH_MAX_WAIT: "${CRL_KUMA_PUSH_MAX_WAIT:-4}"
       # Rows of status history kept per monitor.
       HISTORY_LIMIT: "${HISTORY_LIMIT:-200}"
       LOG_LEVEL: "${LOG_LEVEL:-INFO}"

@@ -26,6 +26,7 @@ import sqlite3
 import secrets
 import threading
 import time
+import random
 import logging
 from contextlib import closing
 from datetime import datetime, timezone, timedelta
@@ -290,6 +291,30 @@ DEFAULT_SAFETY_WINDOW_MIN = 60
 # falls back to the normal schedule.
 DEFAULT_RETRY_MIN = 5
 DEFAULT_RETRY_MAX_MIN = 120
+# --- Outbound resilience (#16): classify CRL failures and retry accordingly --- #
+# Jitter applied to every failure-retry interval, as a +/- fraction. Spreads the
+# retries of many monitors that fail at the same moment (e.g. a shared CDP going
+# down) so they don't all resynchronize onto the same scheduler tick. 0 disables.
+RETRY_JITTER = max(0.0, min(1.0, float(os.environ.get("CRL_RETRY_JITTER", "0.15"))))
+# Sparse-availability handling: after this many consecutive TEMPORARY failures a
+# source is treated as seldom-online — the retry cap widens to
+# SPARSE_RETRY_MAX_MIN so it is polled at a slow cadence (and keeps its
+# last-known-good state) instead of being hammered or given up on. 0 disables.
+SPARSE_FAILURE_THRESHOLD = int(os.environ.get("CRL_SPARSE_FAILURE_THRESHOLD", "5"))
+SPARSE_RETRY_MAX_MIN = int(os.environ.get("CRL_SPARSE_RETRY_MAX_MIN", "1440"))  # 24h
+# Stale-CRL grace (minutes): when a CRL is reachable and authenticated but its
+# nextUpdate has passed (the source simply hasn't published a fresh CRL yet),
+# keep the last-known-good status and re-check sooner, escalating to a failure
+# only once the CRL is overdue by more than this grace. 0 = fail immediately
+# (the pre-#16 behaviour).
+STALE_GRACE_MIN = int(os.environ.get("CRL_STALE_GRACE_MIN", "0"))
+# Uptime Kuma push retry (#15): extra attempts after the first on a transient
+# failure (network error or HTTP 5xx/429). Short backoff with jitter, bounded by
+# a hard total-wait cap so the single serial scheduler thread is never stalled.
+# CRL_KUMA_PUSH_RETRIES=0 restores the single-attempt behaviour.
+KUMA_PUSH_RETRIES = max(0, int(os.environ.get("CRL_KUMA_PUSH_RETRIES", "2")))
+KUMA_PUSH_BACKOFF = max(0.0, float(os.environ.get("CRL_KUMA_PUSH_BACKOFF", "0.5")))
+KUMA_PUSH_MAX_WAIT = max(0.0, float(os.environ.get("CRL_KUMA_PUSH_MAX_WAIT", "4")))
 # Days of CRL-metadata snapshots to retain (crl_snapshots); 0 keeps them forever.
 DEFAULT_CRL_DATA_RETENTION_DAYS = 90
 
@@ -778,7 +803,8 @@ def _pinned_request(method, url, hostname, pinned_ip, **kwargs):
 class CRLResult:
     def __init__(self, status, message, response_ms=None,
                  this_update=None, next_update=None, checks=None,
-                 crl_number=None, crl_issuer=None, revoked_count=None):
+                 crl_number=None, crl_issuer=None, revoked_count=None,
+                 http_status=None):
         self.status = status            # Valid | Revoked | Error | Unknown
         self.message = message
         self.response_ms = response_ms
@@ -795,6 +821,11 @@ class CRLResult:
         # is one of pass | warn | fail | skip (warn is non-failing, e.g. a cert
         # approaching expiry).
         self.checks = checks or []
+        # Last HTTP status observed while fetching the CRL (or None). Used only
+        # internally for failure classification / logging (#16) — it is never
+        # surfaced in the client-facing message, which stays category-level so it
+        # can't be used as an SSRF reconnaissance oracle.
+        self.http_status = http_status
 
 
 def _load_cert(pem_text, label):
@@ -1302,6 +1333,60 @@ def _compose_message(checks, enabled):
     return f"All {len(enabled)} selected checks passed."
 
 
+# Failing checks that indicate a PERMANENT problem — the CRL or its
+# configuration is wrong, so retrying quickly won't help (a fix or a newly
+# published, valid CRL is required). Kept module-level for reuse in tests.
+_PERMANENT_CHECK_KEYS = frozenset((
+    "cert_load", "crl_url", "crl_parse", "crl_signature", "issuer_match",
+))
+# Failing checks that mean the CRL is simply out of date (reachable and
+# authenticated, but past its own nextUpdate).
+_STALE_CHECK_KEYS = frozenset(("this_update", "next_update"))
+
+
+def classify_crl_result(result):
+    """Classify a CRLResult for retry policy (#16). Pure — derives only from the
+    result's status, per-test checks, and (internally captured) HTTP status.
+
+    Returns one of:
+      * ``"ok"``        — not a failure (Valid / Revoked); schedule normally.
+      * ``"permanent"`` — malformed/forged/misconfigured CRL; do not fast-retry.
+      * ``"temporary"`` — transient fetch failure (endpoint down, timeout, DNS,
+                          5xx/429); retry with bounded backoff.
+      * ``"stale"``     — reachable and authenticated but past nextUpdate; the
+                          source hasn't published a fresh CRL yet.
+    """
+    if result.status != "Error":
+        return "ok"
+    failed = {c["key"] for c in (result.checks or []) if c.get("status") == "fail"}
+    if not failed:
+        # An Error with no identified failing check: unknown cause — retry safely.
+        return "temporary"
+    if failed & _PERMANENT_CHECK_KEYS:
+        return "permanent"
+    if "http_200" in failed:
+        # A reachable endpoint that didn't return 200. A 4xx (except 429) is a
+        # standing problem (wrong URL, gone); 5xx/429/unknown are transient.
+        code = getattr(result, "http_status", None)
+        if code is not None and 400 <= code < 500 and code != 429:
+            return "permanent"
+        return "temporary"
+    if "reachable" in failed:
+        return "temporary"
+    if failed <= _STALE_CHECK_KEYS:
+        return "stale"
+    return "temporary"
+
+
+def _crl_overdue_minutes(next_update_iso, now):
+    """Minutes a CRL is past its own nextUpdate (>=0), or None if unknown."""
+    nu = _parse_ts(next_update_iso)
+    if nu is None:
+        return None
+    delta = (now - nu).total_seconds() / 60.0
+    return max(0.0, delta)
+
+
 def _download_crl(url, timeout, max_bytes):
     """Validate egress, pin the IP, GET the CRL (capped). Returns
     (status_code, content, too_large). Raises UnsafeURLError / RequestException."""
@@ -1360,6 +1445,10 @@ def run_crl_check(cert_pem, issuer_pem, crl_uri, enabled_tests=None,
             checks.append({"key": key, "label": TEST_LABELS[key],
                            "status": "pass" if ok else "fail", "message": message})
 
+    # Last HTTP status seen while trying the candidate CRL URLs (internal; feeds
+    # failure classification only — never the client-facing message).
+    last_http_status = None
+
     def finish(response_ms=None, this_update=None, next_update=None, revoked=False,
                crl_number=None, crl_issuer=None, revoked_count=None):
         # Any selected test we never reached couldn't run -> skip.
@@ -1376,6 +1465,7 @@ def run_crl_check(cert_pem, issuer_pem, crl_uri, enabled_tests=None,
             response_ms=response_ms, this_update=this_update,
             next_update=next_update, checks=checks, crl_number=crl_number,
             crl_issuer=crl_issuer, revoked_count=revoked_count,
+            http_status=last_http_status,
         )
 
     # 1. Load the certificate and issuer.
@@ -1424,6 +1514,7 @@ def run_crl_check(cert_pem, issuer_pem, crl_uri, enabled_tests=None,
             continue
         dl_ms = int((time.monotonic() - dl_start) * 1000)
         reached_any = True
+        last_http_status = status  # closed over by finish() for classification
         if status == 200:
             chosen = (url, status, content, too_large)
             chosen_ms = dl_ms
@@ -1558,23 +1649,12 @@ def _normalize_kuma_url(url):
     return urlunsplit((p.scheme, p.netloc, path, urlencode(kept), p.fragment))
 
 
-def push_to_uptime_kuma(url, status, message, logging_enabled=True):
-    """Push a heartbeat to Uptime Kuma. Returns a short outcome token so callers
-    can surface success/failure: None (no URL configured), 'ok' (200 {"ok":true}),
-    'blocked' (egress policy), 'error' (network failure), or 'failed' (reached but
-    not acknowledged)."""
-    if not url or not url.strip():
-        return None
-    # Accept whatever push-URL format the user pasted; fix it before sending.
-    url = _normalize_kuma_url(url)
-    # The push URL carries a secret token and is attacker-influenceable, so it
-    # is subject to the same egress policy and is never logged in full.
-    try:
-        pin_host, pin_ip = validate_outbound_url(url)
-    except UnsafeURLError as e:
-        log.warning("[UptimeKuma] push URL blocked by egress policy: %s", e)
-        return "blocked"
-    kuma_status = "up" if status == "Valid" else "down"
+def _kuma_push_once(url, pin_host, pin_ip, kuma_status, message, logging_enabled=True):
+    """A single Uptime Kuma push attempt. Returns ``(outcome, retryable)`` where
+    outcome is ``'ok'`` / ``'error'`` / ``'failed'`` and ``retryable`` is True
+    only for a transient failure — a network error or an HTTP 5xx/429. A 4xx
+    (other than 429) or a 200 that wasn't acknowledged are terminal: retrying
+    won't change them."""
     try:
         if logging_enabled:
             log.info("[UptimeKuma] push status=%s msg=%s", kuma_status, message)
@@ -1587,7 +1667,7 @@ def push_to_uptime_kuma(url, status, message, logging_enabled=True):
     except requests.exceptions.RequestException:
         # Don't log the exception — it can contain the full URL (token).
         log.warning("[UptimeKuma] push failed (network error).")
-        return "error"
+        return "error", True
     # Uptime Kuma answers HTTP 200 with {"ok":true} on success.
     try:
         ok = resp.status_code == 200 and bool(resp.json().get("ok"))
@@ -1596,10 +1676,62 @@ def push_to_uptime_kuma(url, status, message, logging_enabled=True):
     if ok:
         if logging_enabled:
             log.info("[UptimeKuma] push acknowledged (ok).")
-        return "ok"
+        return "ok", False
+    code = resp.status_code
+    retryable = code >= 500 or code == 429
     # Log the status code only (never the URL/token).
-    log.warning("[UptimeKuma] push not acknowledged (HTTP %s).", resp.status_code)
-    return "failed"
+    log.warning("[UptimeKuma] push not acknowledged (HTTP %s).", code)
+    return "failed", retryable
+
+
+def push_to_uptime_kuma(url, status, message, logging_enabled=True, max_retries=None):
+    """Push a heartbeat to Uptime Kuma. Returns a short outcome token so callers
+    can surface success/failure: None (no URL configured), 'ok' (200 {"ok":true}),
+    'blocked' (egress policy), 'error' (network failure), or 'failed' (reached but
+    not acknowledged).
+
+    Transient failures (a network error, or an HTTP 5xx/429 from the endpoint)
+    are retried up to ``max_retries`` extra times — default ``KUMA_PUSH_RETRIES``
+    — with a short, jittered exponential backoff whose cumulative sleep is capped
+    at ``KUMA_PUSH_MAX_WAIT`` seconds so the single serial scheduler thread is
+    never stalled for long. A 'blocked' egress result and a 4xx (other than 429)
+    are terminal and never retried. The returned token reflects the final
+    attempt; set ``CRL_KUMA_PUSH_RETRIES=0`` to restore single-attempt behaviour."""
+    if not url or not url.strip():
+        return None
+    # Accept whatever push-URL format the user pasted; fix it before sending.
+    url = _normalize_kuma_url(url)
+    # The push URL carries a secret token and is attacker-influenceable, so it
+    # is subject to the same egress policy and is never logged in full.
+    try:
+        pin_host, pin_ip = validate_outbound_url(url)
+    except UnsafeURLError as e:
+        log.warning("[UptimeKuma] push URL blocked by egress policy: %s", e)
+        return "blocked"
+    kuma_status = "up" if status == "Valid" else "down"
+    extra = KUMA_PUSH_RETRIES if max_retries is None else max(0, int(max_retries))
+    attempts = 1 + extra
+    waited = 0.0
+    outcome = "error"
+    attempt = 0
+    for attempt in range(attempts):
+        outcome, retryable = _kuma_push_once(
+            url, pin_host, pin_ip, kuma_status, message, logging_enabled)
+        if outcome == "ok" or not retryable:
+            break
+        # More attempts left and still retryable: back off with jitter, but never
+        # exceed the total-wait budget (stop early if it's spent).
+        if attempt < attempts - 1 and KUMA_PUSH_BACKOFF > 0:
+            delay = KUMA_PUSH_BACKOFF * (2 ** attempt) * (1.0 + random.uniform(0, 0.25))
+            delay = min(delay, max(0.0, KUMA_PUSH_MAX_WAIT - waited))
+            if delay <= 0:
+                break
+            time.sleep(delay)
+            waited += delay
+    if outcome != "ok":
+        log.warning("[UptimeKuma] push unsuccessful after %d attempt(s) (%s).",
+                    attempt + 1, outcome)
+    return outcome
 
 
 # --------------------------------------------------------------------------- #
@@ -1899,15 +2031,24 @@ def resolve_retry_min(db, row):
         return DEFAULT_RETRY_MIN
 
 
-def _compute_retry_run(now, consecutive_failures, retry_min, backoff, retry_max_min):
+def _compute_retry_run(now, consecutive_failures, retry_min, backoff, retry_max_min,
+                       jitter=None):
     """Next-run time after a failed check. With backoff the interval doubles per
-    consecutive failure (1-based), capped at retry_max_min."""
+    consecutive failure (1-based), capped at retry_max_min. A +/- ``jitter``
+    fraction (default ``RETRY_JITTER``) is then applied so simultaneous failures
+    across monitors don't resynchronize onto the same tick; the jittered
+    interval is still floored at 1 minute and never exceeds the cap."""
     base = max(1, int(retry_min))
     if backoff:
         cap = max(base, int(retry_max_min or base))
         interval = min(base * (2 ** max(0, int(consecutive_failures) - 1)), cap)
     else:
+        cap = base
         interval = base
+    frac = RETRY_JITTER if jitter is None else jitter
+    if frac:
+        interval = interval * (1.0 + random.uniform(-frac, frac))
+    interval = max(1.0, min(float(interval), float(cap)))
     return now + timedelta(minutes=interval)
 
 
@@ -2001,24 +2142,76 @@ def _run_monitor_check(db, row):
     # below and HOLDS the notification flap state machine, so an intentional
     # window can't advance a monitor into a "down" alert.
     in_maint = _in_maintenance_window(db, rid, now)
-    # Failure-retry: on an Error, re-check after the (optionally backing-off)
-    # retry interval instead of the normal schedule; reset the streak otherwise.
+    # Failure-retry (#16): classify the outcome and schedule accordingly.
+    #   ok        -> normal schedule, streak reset.
+    #   permanent -> normal (slow) schedule, NOT fast-retried (a config fix or a
+    #                newly published valid CRL is needed); logged once.
+    #   temporary -> bounded backoff retry; after SPARSE_FAILURE_THRESHOLD
+    #                consecutive failures the cap widens (seldom-online source).
+    #   stale     -> re-check soon; within the stale grace the last-known-good
+    #                status is held instead of flipping the monitor to failing.
     prev_failures = row["consecutive_failures"] if "consecutive_failures" in row.keys() else 0
     retry_min = resolve_retry_min(db, row)
-    if result.status == "Error" and retry_min > 0:
-        consecutive = (prev_failures or 0) + 1
-        backoff = get_setting(db, "retry_backoff") == "true"
-        try:
-            retry_max = int(get_setting(db, "retry_max_min", str(DEFAULT_RETRY_MAX_MIN)))
-        except (TypeError, ValueError):
-            retry_max = DEFAULT_RETRY_MAX_MIN
-        next_run = _compute_retry_run(now, consecutive, retry_min, backoff, retry_max).isoformat()
-    else:
-        consecutive = 0 if result.status != "Error" else (prev_failures or 0)
-        next_run = _compute_next_run(
+    backoff = get_setting(db, "retry_backoff") == "true"
+    try:
+        retry_max = int(get_setting(db, "retry_max_min", str(DEFAULT_RETRY_MAX_MIN)))
+    except (TypeError, ValueError):
+        retry_max = DEFAULT_RETRY_MAX_MIN
+
+    fclass = classify_crl_result(result)
+    effective_status = result.status
+    effective_message = result.message
+
+    def _normal_next_run():
+        return _compute_next_run(
             now, schedule_mode, row["frequency_min"], safety_window_min,
             result.next_update,
-        ).isoformat()
+        )
+
+    if fclass == "ok":
+        consecutive = 0
+        next_run_dt = _normal_next_run()
+    elif fclass == "permanent":
+        consecutive = (prev_failures or 0) + 1
+        if (prev_failures or 0) == 0:
+            log.warning("[Worker] '%s' CRL permanently failing (%s); not "
+                        "fast-retrying until the configuration is fixed or a "
+                        "valid CRL is published", alias, result.message)
+        next_run_dt = _normal_next_run()
+    elif fclass == "stale":
+        consecutive = (prev_failures or 0) + 1
+        overdue = _crl_overdue_minutes(result.next_update, now)
+        try:
+            grace = int(get_setting(db, "crl_stale_grace_min", str(STALE_GRACE_MIN)))
+        except (TypeError, ValueError):
+            grace = STALE_GRACE_MIN
+        if grace > 0 and overdue is not None and overdue <= grace and prev_status == "Valid":
+            # Hold the last-known-good status: the CRL is authentic, just late.
+            effective_status = "Valid"
+            effective_message = (
+                f"Last-known-good CRL retained: the source has not published an "
+                f"updated CRL yet (overdue {int(overdue)} min, within the "
+                f"{int(grace)} min grace).")
+            log.info("[Worker] '%s' stale CRL held within grace (%s)",
+                     alias, effective_message)
+        next_run_dt = (_compute_retry_run(now, consecutive, retry_min, backoff, retry_max)
+                       if retry_min > 0 else _normal_next_run())
+    else:  # temporary
+        if retry_min > 0:
+            consecutive = (prev_failures or 0) + 1
+            eff_backoff, eff_cap = backoff, retry_max
+            if SPARSE_FAILURE_THRESHOLD and consecutive >= SPARSE_FAILURE_THRESHOLD:
+                eff_backoff = True
+                eff_cap = max(retry_max, SPARSE_RETRY_MAX_MIN)
+                if consecutive == SPARSE_FAILURE_THRESHOLD:
+                    log.warning("[Worker] '%s' treated as seldom-online after %d "
+                                "consecutive temporary failures; widening retry "
+                                "cap to %d min", alias, consecutive, eff_cap)
+            next_run_dt = _compute_retry_run(now, consecutive, retry_min, eff_backoff, eff_cap)
+        else:
+            consecutive = (prev_failures or 0) + 1
+            next_run_dt = _normal_next_run()
+    next_run = next_run_dt.isoformat()
     # Persist the newly observed CRL Number; keep the prior value on a run that
     # produced none (failed/unparsed CRL) so rollback detection survives blips.
     stored_crl_number = (str(result.crl_number) if result.crl_number is not None
@@ -2031,7 +2224,7 @@ def _run_monitor_check(db, row):
     # advances toward a "down" alert nor emits a spurious "recovered".
     prev_alert_failures = row["alert_failures"] if "alert_failures" in row.keys() else 0
     prev_alert_active = row["alert_active"] if "alert_active" in row.keys() else 0
-    is_failing = result.status != "Valid"
+    is_failing = effective_status != "Valid"
     if in_maint:
         new_alert_failures = int(prev_alert_failures or 0)
         new_alert_active = int(bool(prev_alert_active))
@@ -2050,7 +2243,7 @@ def _run_monitor_check(db, row):
                   alert_failures=?, alert_active=?, updated_at=?
             WHERE id=?""",
         (
-            now.isoformat(), next_run, result.status, result.message,
+            now.isoformat(), next_run, effective_status, effective_message,
             result.response_ms, result.this_update, result.next_update,
             json.dumps(result.checks), stored_crl_number, consecutive,
             new_alert_failures, 1 if new_alert_active else 0,
@@ -2058,14 +2251,15 @@ def _run_monitor_check(db, row):
         ),
     )
 
-    # Capture a CRL-metadata snapshot and prune beyond the retention window.
+    # Capture a CRL-metadata snapshot and prune beyond the retention window. The
+    # snapshot records the *actual* CRL status (e.g. stale), not a held value.
     _record_crl_snapshot(db, rid, now, result)
 
-    if prev_status != result.status:
+    if prev_status != effective_status:
         db.execute(
             "INSERT INTO history (monitor_id, status, message, timestamp) "
             "VALUES (?, ?, ?, ?)",
-            (rid, result.status, result.message, now.isoformat()),
+            (rid, effective_status, effective_message, now.isoformat()),
         )
         # Trim history to HISTORY_LIMIT rows per monitor, but never drop a
         # row that carries an operator comment (it's referenced by reports).
@@ -2079,12 +2273,12 @@ def _run_monitor_check(db, row):
                   )""",
             (rid, rid, HISTORY_LIMIT),
         )
-        log.info("[Worker] '%s' status changed %s -> %s", alias, prev_status, result.status)
+        log.info("[Worker] '%s' status changed %s -> %s", alias, prev_status, effective_status)
 
     db.commit()
 
-    if not log_only_failures or result.status != "Valid":
-        log.info("[Worker] '%s' -> %s (%s ms)", alias, result.status, result.response_ms)
+    if not log_only_failures or effective_status != "Valid":
+        log.info("[Worker] '%s' -> %s (%s ms)", alias, effective_status, result.response_ms)
 
     # Push the CRL metadata (CA, CRL number, revoked count, time remaining,
     # next update) — the same data captured for the CRL Data history — and
@@ -2100,11 +2294,15 @@ def _run_monitor_check(db, row):
             log.info("[Worker] '%s' in maintenance window; suppressing Uptime Kuma push",
                      alias)
     else:
-        kuma_result = push_to_uptime_kuma(row["uptime_kuma_url"], result.status,
+        kuma_result = push_to_uptime_kuma(row["uptime_kuma_url"], effective_status,
                                           _kuma_message(result), kuma_logging)
     db.execute("UPDATE monitors SET last_kuma_push=? WHERE id=?", (kuma_result, rid))
     db.commit()
     result.kuma_push = kuma_result
+    # Reflect a stale-grace hold in the returned object so a manual check shows
+    # the same held status the monitor now carries (no-op unless grace engaged).
+    result.status = effective_status
+    result.message = effective_message
 
     # Native notification channels: fire only on a status TRANSITION detected by
     # the flap state machine above, and never while in a maintenance window

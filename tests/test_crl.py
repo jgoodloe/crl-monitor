@@ -432,13 +432,15 @@ def test_revocation_reason_surfaced(m, monkeypatch):
 
 def test_retry_compute_fixed_and_backoff(m):
     now = datetime.now(timezone.utc)
-    fixed = m._compute_retry_run(now, 3, 5, False, 120)
+    # jitter=0 pins the interval exactly (jitter itself is covered in
+    # tests/test_outbound_resilience.py).
+    fixed = m._compute_retry_run(now, 3, 5, False, 120, jitter=0)
     assert abs((fixed - (now + timedelta(minutes=5))).total_seconds()) < 1
     # backoff: 5 * 2^(3-1) = 20
-    bo = m._compute_retry_run(now, 3, 5, True, 120)
+    bo = m._compute_retry_run(now, 3, 5, True, 120, jitter=0)
     assert abs((bo - (now + timedelta(minutes=20))).total_seconds()) < 1
     # backoff capped at retry_max_min
-    capped = m._compute_retry_run(now, 10, 5, True, 30)
+    capped = m._compute_retry_run(now, 10, 5, True, 30, jitter=0)
     assert abs((capped - (now + timedelta(minutes=30))).total_seconds()) < 1
 
 
