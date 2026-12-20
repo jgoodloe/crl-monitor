@@ -5,6 +5,8 @@
 #                   (reusable security.yml)
 #   3. the image is built AND scanned — the built image has no fixable
 #      HIGH/CRITICAL (base-image + OS packages), checked BEFORE the push
+#   4. the image boots — a root-owned data volume auto-migrates and the process
+#      runs as uid 10001 (regression guard for the v1.4.0 crash-loop)
 #
 # Publishing is fully automatic once all of the above are green (no manual
 # approval gate). A failure at any stage means no image is pushed for that
@@ -120,7 +122,16 @@ jobs:
           format: table
           trivyignores: .trivyignore.yaml
 
-      # Reached only when tests + dep scan + image scan all passed.
+      # Gate 4 — boot the built image against a ROOT-OWNED data volume and assert
+      # it auto-migrates ownership and runs as uid 10001. Guards the v1.4.0 ->
+      # v1.4.1 regression (a root-owned bind mount crash-looped the non-root
+      # image). Exercises the entrypoint's root migrate-and-drop path end to end
+      # — the one path the unit tests can't (needs a real root container +
+      # setpriv). Runs before the push, so a boot failure blocks publishing.
+      - name: Boot test — volume auto-migration + non-root
+        run: ./tests/boot_migration_test.sh "ghcr.io/jgoodloe/crl-monitor:latest"
+
+      # Reached only when tests + dep scan + image scan + boot test all passed.
       - name: Push image
         uses: docker/build-push-action@v7
         with:

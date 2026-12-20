@@ -6,8 +6,11 @@
 # Docs: https://docs.github.com/code-security/dependabot/dependabot-version-updates
 version: 2
 updates:
-  # --- Python packages (requirements.txt / requirements-dev.txt) ------------ #
+  # --- Python packages (requirements.in -> hashed requirements.txt lock) ----- #
   # This is where the security fixes land (cryptography, requests, Flask, …).
+  # requirements.txt is a uv-generated, hash-pinned lock (issue #27); Dependabot
+  # bumps pins here and CI re-gates. A transitive-only bump may need a local
+  # recompile — see the command in requirements.in.
   - package-ecosystem: "pip"
     directory: "/"
     schedule:
@@ -28,7 +31,8 @@ updates:
           - "minor"
           - "patch"
 
-  # --- Dockerfile base image (python:3.12-slim) ----------------------------- #
+  # --- Dockerfile base image (python:3.15-slim, digest-pinned) -------------- #
+  # Bumps the sha256 digest the FROM line is pinned to (issue #27).
   - package-ecosystem: "docker"
     directory: "/"
     schedule:

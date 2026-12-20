@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with a `v` prefix (e.g. `v1.2.0`).
 
+## [Unreleased]
+
+### Added
+- CI boot test (`tests/boot_migration_test.sh`), run in the image-publish
+  pipeline after the image is built but before it is pushed: it seeds a
+  root-owned data volume, runs the built image, and asserts the entrypoint
+  auto-migrates ownership to uid 10001 and the process drops to that uid. This
+  is a regression guard for the v1.4.0 crash-loop fixed in v1.4.1, exercising
+  the one entrypoint path the unit tests can't (the root migrate-and-drop path,
+  which needs a real root container plus `setpriv`).
+
+### Changed
+- **Reproducible, tamper-evident builds** (#27). Runtime dependencies are now a
+  fully pinned, hashed lockfile: `requirements.in` holds the human-edited direct
+  deps, and `requirements.txt` is generated from it (`uv pip compile
+  --generate-hashes --universal`) with the complete transitive closure and
+  per-artifact hashes. Test/CI dependencies are locked the same way
+  (`requirements-dev.in` → hashed `requirements-dev.txt`), since CI installs both
+  files together and the hashed runtime lock puts pip in `--require-hashes` mode
+  for the whole install. The Dockerfile installs the runtime lock with `pip
+  install --require-hashes`, and the base image is pinned by digest
+  (`python:3.15-slim@sha256:…`) instead of a floating tag. Dependabot bumps both
+  the pins and the digest; `apt-get upgrade` still layers OS security fixes on
+  top, so OS-package CVE remediation is unaffected.
+
 ## [v1.4.1] - 2026-12-13
 
 ### Fixed
