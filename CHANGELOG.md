@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with a `v` prefix (e.g. `v1.2.0`).
 
+## [Unreleased]
+
+### Added
+- CI boot test (`tests/boot_migration_test.sh`), run in the image-publish
+  pipeline after the image is built but before it is pushed: it seeds a
+  root-owned data volume, runs the built image, and asserts the entrypoint
+  auto-migrates ownership to uid 10001 and the process drops to that uid. This
+  is a regression guard for the v1.4.0 crash-loop fixed in v1.4.1, exercising
+  the one entrypoint path the unit tests can't (the root migrate-and-drop path,
+  which needs a real root container plus `setpriv`).
+
 ## [v1.4.1] - 2026-12-13
 
 ### Fixed
