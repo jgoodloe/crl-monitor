@@ -74,3 +74,18 @@ def test_source_requirements_in_exists():
     # The human-edited source must exist so the lock can be regenerated.
     assert os.path.exists(REQ_SRC), "requirements.in (lock source) must exist"
     assert "uv pip compile" in _read(REQ_SRC), "requirements.in should document the regen command"
+
+
+def test_dev_lock_is_also_hashed():
+    # CI installs requirements.txt and requirements-dev.txt in one pip command;
+    # because the runtime lock is hashed, pip runs in --require-hashes mode for
+    # the whole install, so the dev lock must be fully pinned and hashed too
+    # (otherwise the test + pip-audit jobs fail to install).
+    dev_lock = os.path.join(ROOT, "requirements-dev.txt")
+    assert os.path.exists(dev_lock), "requirements-dev.txt must exist"
+    text = _read(dev_lock)
+    assert "--hash=sha256:" in text, "requirements-dev.txt must be hash-pinned"
+    for line in _top_level_requirement_lines(text):
+        assert "==" in line, f"unpinned dev requirement in lockfile: {line!r}"
+    assert os.path.exists(os.path.join(ROOT, "requirements-dev.in")), \
+        "requirements-dev.in (dev lock source) must exist"

@@ -1,0 +1,11 @@
+# Development/test dependencies — human-edited source, installed on top of the
+# runtime deps (requirements.txt). requirements-dev.txt is the GENERATED lock:
+# pytest's full closure, each version pinned with artifact hashes. CI installs
+# requirements.txt and requirements-dev.txt together, and because the runtime
+# lock is hashed, pip runs in --require-hashes mode for the whole install — so
+# the dev deps MUST be hashed too. Regenerate after editing this file with:
+#
+#     uv pip compile requirements-dev.in --generate-hashes --universal \
+#         --constraint requirements.txt -o requirements-dev.txt
+#
+pytest==9.2.0

@@ -22,8 +22,11 @@ with a `v` prefix (e.g. `v1.2.0`).
   fully pinned, hashed lockfile: `requirements.in` holds the human-edited direct
   deps, and `requirements.txt` is generated from it (`uv pip compile
   --generate-hashes --universal`) with the complete transitive closure and
-  per-artifact hashes. The Dockerfile installs it with `pip install
-  --require-hashes`, and the base image is pinned by digest
+  per-artifact hashes. Test/CI dependencies are locked the same way
+  (`requirements-dev.in` → hashed `requirements-dev.txt`), since CI installs both
+  files together and the hashed runtime lock puts pip in `--require-hashes` mode
+  for the whole install. The Dockerfile installs the runtime lock with `pip
+  install --require-hashes`, and the base image is pinned by digest
   (`python:3.15-slim@sha256:…`) instead of a floating tag. Dependabot bumps both
   the pins and the digest; `apt-get upgrade` still layers OS security fixes on
   top, so OS-package CVE remediation is unaffected.
