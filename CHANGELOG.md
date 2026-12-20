@@ -17,6 +17,17 @@ with a `v` prefix (e.g. `v1.2.0`).
   the one entrypoint path the unit tests can't (the root migrate-and-drop path,
   which needs a real root container plus `setpriv`).
 
+### Changed
+- **Reproducible, tamper-evident builds** (#27). Runtime dependencies are now a
+  fully pinned, hashed lockfile: `requirements.in` holds the human-edited direct
+  deps, and `requirements.txt` is generated from it (`uv pip compile
+  --generate-hashes --universal`) with the complete transitive closure and
+  per-artifact hashes. The Dockerfile installs it with `pip install
+  --require-hashes`, and the base image is pinned by digest
+  (`python:3.15-slim@sha256:…`) instead of a floating tag. Dependabot bumps both
+  the pins and the digest; `apt-get upgrade` still layers OS security fixes on
+  top, so OS-package CVE remediation is unaffected.
+
 ## [v1.4.1] - 2026-12-13
 
 ### Fixed

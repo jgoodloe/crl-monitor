@@ -1,5 +1,12 @@
 # CRL Monitor — single container (API + UI + scheduler in one process group)
-FROM python:3.15-slim
+#
+# The base image is pinned by digest for reproducible builds (issue #27): the
+# same Dockerfile always starts from the exact same bytes. The human-readable
+# tag (python:3.15-slim) is kept alongside the digest for readability. The
+# Dockerfile `docker` package-ecosystem in dependabot.yml bumps this digest (and
+# tag) on a schedule. `apt-get upgrade` below still layers OS security fixes on
+# top, so a digest-pinned base does NOT freeze OS-package CVE remediation.
+FROM python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
 
 # OpenSSL libs are present in the base image; the app uses the `cryptography`
 # Python library for CRL parsing/verification, so no openssl CLI is required.
@@ -25,8 +32,15 @@ COPY requirements.txt .
 # slim base ships an older setuptools/pip that the image CVE gate flags as a
 # fixable HIGH (e.g. setuptools CVE-2025-47273, fixed in 78.1.1). Pulling the
 # patched versions clears it so a release image can publish.
+#
+# requirements.txt is a fully pinned, hashed lockfile generated from
+# requirements.in (see that file's header for the one-line regen command).
+# Install it with --require-hashes so every runtime dependency — direct AND
+# transitive — must match a recorded artifact hash: the Python layer becomes
+# reproducible and tamper-evident (issue #27). A bumped pin with a missing or
+# wrong hash fails the build here, before anything is published.
 RUN pip install --no-cache-dir --upgrade "pip" "setuptools>=78.1.1" "wheel" \
-    && pip install --no-cache-dir -r requirements.txt
+    && pip install --no-cache-dir --require-hashes -r requirements.txt
 
 COPY app/ ./app/
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh

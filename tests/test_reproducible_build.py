@@ -1,0 +1,76 @@
+"""Guards for reproducible, tamper-evident builds (#27).
+
+The runtime image must build from a digest-pinned base and install a fully
+pinned, hashed lockfile with ``pip --require-hashes``. These static checks keep
+that wiring from regressing (e.g. a hand-edit that drops the digest, removes
+``--require-hashes``, or leaves an unpinned/unhashed requirement). They parse
+files only -- no network, no Docker.
+"""
+import os
+import re
+
+HERE = os.path.dirname(__file__)
+ROOT = os.path.join(HERE, "..")
+DOCKERFILE = os.path.join(ROOT, "Dockerfile")
+REQ_LOCK = os.path.join(ROOT, "requirements.txt")
+REQ_SRC = os.path.join(ROOT, "requirements.in")
+
+
+def _read(path):
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+# --------------------------------------------------------------------------- #
+# Dockerfile
+# --------------------------------------------------------------------------- #
+def test_base_image_pinned_by_digest():
+    body = _read(DOCKERFILE)
+    m = re.search(r"^FROM\s+python:[\w.-]+@sha256:([0-9a-f]{64})\b", body, re.MULTILINE)
+    assert m, "base image must be pinned by a full sha256 digest (FROM python:...@sha256:<64 hex>)"
+
+
+def test_requirements_installed_with_require_hashes():
+    body = _read(DOCKERFILE)
+    assert "--require-hashes" in body, "requirements must be installed with pip --require-hashes"
+    # The hashed install must target the lockfile.
+    assert re.search(r"--require-hashes[^\n]*requirements\.txt", body), \
+        "--require-hashes must apply to the requirements.txt install"
+
+
+# --------------------------------------------------------------------------- #
+# Lockfile
+# --------------------------------------------------------------------------- #
+def _top_level_requirement_lines(text):
+    # A pinned requirement starts at column 0 with the package name; hashes,
+    # markers and comments are continuation (indented) or comment lines.
+    out = []
+    for line in text.splitlines():
+        if not line or line[0].isspace() or line.lstrip().startswith("#"):
+            continue
+        out.append(line)
+    return out
+
+
+def test_lockfile_every_requirement_is_pinned_and_hashed():
+    text = _read(REQ_LOCK)
+    assert "--hash=sha256:" in text, "lockfile must carry artifact hashes"
+    reqs = _top_level_requirement_lines(text)
+    assert reqs, "lockfile has no requirements"
+    for line in reqs:
+        # Each top-level dependency must be exact-pinned with '=='.
+        assert "==" in line, f"unpinned requirement in lockfile: {line!r}"
+
+
+def test_lockfile_includes_transitive_closure():
+    text = _read(REQ_LOCK).lower()
+    # These are transitive deps (not listed in requirements.in); their presence
+    # proves the lockfile is a compiled closure, not just the direct pins.
+    for pkg in ("werkzeug==", "cffi==", "urllib3=="):
+        assert pkg in text, f"expected transitive dependency {pkg!r} missing from lockfile"
+
+
+def test_source_requirements_in_exists():
+    # The human-edited source must exist so the lock can be regenerated.
+    assert os.path.exists(REQ_SRC), "requirements.in (lock source) must exist"
+    assert "uv pip compile" in _read(REQ_SRC), "requirements.in should document the regen command"
