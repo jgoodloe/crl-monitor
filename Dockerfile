@@ -6,7 +6,7 @@
 # Dockerfile `docker` package-ecosystem in dependabot.yml bumps this digest (and
 # tag) on a schedule. `apt-get upgrade` below still layers OS security fixes on
 # top, so a digest-pinned base does NOT freeze OS-package CVE remediation.
-FROM python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
+FROM python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 
 # OpenSSL libs are present in the base image; the app uses the `cryptography`
 # Python library for CRL parsing/verification, so no openssl CLI is required.
