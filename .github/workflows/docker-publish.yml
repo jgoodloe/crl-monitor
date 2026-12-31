@@ -38,6 +38,19 @@ on:
 permissions:
   contents: read
 
+# Serialize all publish runs repo-wide. A release merge fires two runs within
+# seconds of each other — the push to main (rolling :latest) and the push of the
+# vX.Y.Z tag (versioned image + GitHub Release) — building identical layers.
+# Pushing both to GHCR at once races on the shared blob uploads and intermittently
+# fails the manifest push with "blob unknown to registry". A single shared group
+# (keyed only by the workflow, not the ref) makes the second run queue behind the
+# first instead of racing it. cancel-in-progress is false on purpose: both runs
+# must finish — we need the rolling :latest AND the versioned image + Release — so
+# a queued run waits rather than being cancelled.
+concurrency:
+  group: ${{ github.workflow }}-publish
+  cancel-in-progress: false
+
 jobs:
   # Gate 1 — tests must pass.
   tests:
