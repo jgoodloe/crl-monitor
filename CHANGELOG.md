@@ -19,6 +19,11 @@ with a `v` prefix (e.g. `v1.2.0`).
   whatever interpreter happened to generate it (3.13+), silently omitting that
   dependency and breaking `pip install --require-hashes` on CI's Python 3.12.
 
+### Security
+- Refreshed the digest-pinned base image (`python:3.15-slim`
+  `614f360…` → `0f67aa5…`), pulling the latest upstream Debian/Python security
+  updates into the published container (#98).
+
 ## [v1.4.2] - 2026-12-20
 
 ### Added
