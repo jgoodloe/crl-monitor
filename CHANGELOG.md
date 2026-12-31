@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with a `v` prefix (e.g. `v1.2.0`).
 
+## [Unreleased]
+
+### Changed
+- Bumped Authlib 1.9.12 → 1.10.0.
+- **Lockfiles now resolve for Python 3.12** (the oldest interpreter any consumer
+  uses — CI runs 3.12, the Docker image runs 3.15). The `requirements.txt` /
+  `requirements-dev.txt` regen commands now pass `uv pip compile … --python-version
+  3.12`, and the regenerated locks include dependencies that are conditional on
+  older Pythons — notably `typing-extensions; python_version < "3.13"`, newly
+  required by Authlib 1.10.0. Without the pinned floor, `uv` resolved the lock for
+  whatever interpreter happened to generate it (3.13+), silently omitting that
+  dependency and breaking `pip install --require-hashes` on CI's Python 3.12.
+
 ## [v1.4.2] - 2026-12-20
 
 ### Added

@@ -76,6 +76,22 @@ def test_source_requirements_in_exists():
     assert "uv pip compile" in _read(REQ_SRC), "requirements.in should document the regen command"
 
 
+def test_lockfiles_resolved_for_ci_python_floor():
+    # The locks must be compiled with an explicit '--python-version 3.12' floor:
+    # CI (tests.yml, security.yml) runs 3.12 while the Docker image runs 3.15, and
+    # --universal alone resolves for whatever interpreter generated the lock. Without
+    # the pinned floor, uv silently omits deps conditional on older Pythons (e.g.
+    # 'typing-extensions; python_version < "3.13"', required by Authlib 1.10.0),
+    # which breaks 'pip install --require-hashes' on 3.12. uv records the exact
+    # compile command in each lock's header, so guard that it carries the floor.
+    for lock in (REQ_LOCK, os.path.join(ROOT, "requirements-dev.txt")):
+        header = _read(lock).splitlines()[1] if len(_read(lock).splitlines()) > 1 else ""
+        assert "--python-version 3.12" in header, (
+            f"{os.path.basename(lock)} must be compiled with '--python-version 3.12' "
+            f"(the oldest CI interpreter); regen per the .in header. Got: {header!r}"
+        )
+
+
 def test_dev_lock_is_also_hashed():
     # CI installs requirements.txt and requirements-dev.txt in one pip command;
     # because the runtime lock is hashed, pip runs in --require-hashes mode for
