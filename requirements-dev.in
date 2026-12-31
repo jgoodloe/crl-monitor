@@ -6,6 +6,10 @@
 # the dev deps MUST be hashed too. Regenerate after editing this file with:
 #
 #     uv pip compile requirements-dev.in --generate-hashes --universal \
-#         --constraint requirements.txt -o requirements-dev.txt
+#         --python-version 3.12 --constraint requirements.txt -o requirements-dev.txt
+#
+# `--python-version 3.12` matches the runtime lock's floor (see requirements.in):
+# it must cover the oldest Python any consumer uses (CI runs 3.12) so the lock
+# never omits deps conditional on older Pythons under --require-hashes.
 #
 pytest==9.2.0
