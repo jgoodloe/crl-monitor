@@ -47,6 +47,7 @@
   .badge.Valid { background: rgba(34,197,94,.15); color: var(--good); }
   .badge.Revoked { background: rgba(239,68,68,.15); color: var(--bad); }
   .badge.Error { background: rgba(245,158,11,.15); color: var(--warn); }
+  .badge.Warning { background: rgba(234,179,8,.18); color: #eab308; }
   .badge.Unknown { background: rgba(100,116,139,.2); color: var(--muted); }
   .muted { color: var(--muted); }
   .msg { font-size: 12px; min-height: 16px; }
@@ -143,6 +144,7 @@
     <button class="secondary" onclick="openReports()">Reports</button>
     <button class="secondary" onclick="openSettings()">Settings</button>
     <button class="secondary" data-admin-only onclick="openTokens()">API Tokens</button>
+    <button class="secondary" data-admin-only onclick="openAudit()">Audit</button>
     <button data-admin-only onclick="openForm()">+ Add monitor</button>
     <button class="secondary" id="logoutBtn" style="display:none" onclick="doLogout()">Logout</button>
   </div>
@@ -229,7 +231,15 @@
           <span class="muted">— re-check sooner after an error; 0 disables; blank inherits</span></label>
         <input type="number" id="f_retry" min="0" placeholder="inherit global default">
       </div>
-      <div></div>
+      <div>
+        <label>Warning impact
+          <span class="muted">— how a degraded "Warning" counts</span></label>
+        <select id="f_warn">
+          <option value="">Use the global default</option>
+          <option value="up">Up (answered, degraded — no alert)</option>
+          <option value="down">Down (alert &amp; dent uptime)</option>
+        </select>
+      </div>
     </div>
     <div class="check">
       <input type="checkbox" id="f_enabled" checked>
@@ -312,6 +322,15 @@
     <select id="s_sched">
       <option value="frequency">Fixed frequency (each monitor's interval)</option>
       <option value="next_update">From CRL nextUpdate + safety window</option>
+    </select>
+    <label style="margin-top:16px">Degraded "Warning" impact</label>
+    <div class="muted small" style="margin-bottom:6px">
+      How a Warning (the CRL was fetched and authenticated but raised an advisory
+      — e.g. a certificate nearing expiry) is treated. Per-monitor overridable.
+    </div>
+    <select id="s_warn">
+      <option value="up">Up — answered (degraded); no alert, does not dent uptime</option>
+      <option value="down">Down — treat like a failure (alert &amp; dent uptime)</option>
     </select>
     <label style="margin-top:16px">Default safety window (minutes)</label>
     <div class="muted small" style="margin-bottom:6px">
@@ -431,6 +450,20 @@
     <div id="tok_list" style="margin-top:12px"></div>
     <div class="modal-actions">
       <button class="secondary" onclick="closeTokens()">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- Audit modal (admin only) -->
+<div class="overlay" id="auditOverlay">
+  <div class="modal wide">
+    <h2>Audit log</h2>
+    <p class="muted small">Security-relevant events across all monitors: logins,
+      token and settings changes, and monitor create/enable/disable/update/delete.
+      Secrets are never recorded.</p>
+    <div id="audit_list" style="margin-top:8px">Loading…</div>
+    <div class="modal-actions">
+      <button class="secondary" onclick="closeAudit()">Close</button>
     </div>
   </div>
 </div>
@@ -710,6 +743,7 @@ function openForm() {
   document.getElementById('f_kuma').placeholder = 'https://status.example.com/api/push/TOKEN';
   document.getElementById('f_freq').value = 60;
   document.getElementById('f_sched').value = '';
+  document.getElementById('f_warn').value = '';
   document.getElementById('f_enabled').checked = true;
   document.getElementById('f_tests_inherit').checked = true;
   renderTestChecks('f_tests_box', 'f_t_', globalDefaultTests);
@@ -734,6 +768,7 @@ function populateForm(r) {
   document.getElementById('f_enabled').checked = r.enabled;
   document.getElementById('f_resptime').value = (r.response_time_ms == null ? '' : r.response_time_ms);
   document.getElementById('f_sched').value = r.schedule_mode || '';
+  document.getElementById('f_warn').value = r.warning_mode || '';
   document.getElementById('f_safety').value = (r.safety_window_min == null ? '' : r.safety_window_min);
   document.getElementById('f_retry').value = (r.retry_min == null ? '' : r.retry_min);
   const inherit = (r.tests == null);
@@ -779,6 +814,7 @@ async function saveForm() {
       ? null : parseInt(document.getElementById('f_resptime').value),
     // '' => inherit the global scheduling default; else this monitor's own.
     schedule_mode: document.getElementById('f_sched').value || null,
+    warning_mode: document.getElementById('f_warn').value || null,
     safety_window_min: document.getElementById('f_safety').value === ''
       ? null : parseInt(document.getElementById('f_safety').value),
     retry_min: document.getElementById('f_retry').value === ''
@@ -854,11 +890,41 @@ async function showHist(id) {
   const res = await fetch(API('/monitors/' + id + '/history?limit=100'));
   const data = await res.json();
   if (!data.length) { body.innerHTML = '<span class="muted">No status changes recorded yet.</span>'; return; }
-  body.innerHTML = data.map(h =>
-    `<div class="hist-row">
-       <span><span class="badge ${h.status}">${h.status}</span> ${esc(h.message)}</span>
-       <span class="muted">${fmt(h.timestamp)}</span>
-     </div>`).join('');
+  body.innerHTML = data.map((h, i) => {
+    const checks = h.checks || [];
+    const pills = checks.map(c =>
+      `<span class="pill ${c.status}" title="${esc((c.label || c.key) + ': ' + (c.message || ''))}">${esc(SHORT_TEST[c.key] || c.key)}</span>`).join('');
+    let net = '';
+    if (h.net) {
+      const n = h.net;
+      const resolved = (n.resolved || []).map(ip => {
+        const used = (ip === n.used_ip) ? ' (used)' : '';
+        let probe = '';
+        if (n.probe && Object.prototype.hasOwnProperty.call(n.probe, ip)) {
+          probe = n.probe[ip] ? ' ✓reachable' : ' ✕no-connect';
+        }
+        return esc(ip) + used + probe;
+      }).join(', ');
+      net = `<div class="small muted" style="margin-top:4px">network: ${esc(n.host || '')}${n.port ? (':' + n.port) : ''} → ${resolved || 'did not resolve'}</div>`;
+    }
+    const hasDetail = pills || net;
+    const detail = hasDetail
+      ? `<div id="hd${i}" style="display:none;margin-top:6px">${pills ? `<div class="check-pills">${pills}</div>` : ''}${net}</div>`
+      : '';
+    const toggle = hasDetail
+      ? ` <a href="#" class="small" style="color:var(--accent)" onclick="return toggleHist(${i})">details</a>` : '';
+    return `<div class="hist-row" style="flex-direction:column;align-items:stretch;gap:2px">
+       <span style="display:flex;justify-content:space-between;gap:8px">
+         <span><span class="badge ${h.status}">${h.status}</span> ${esc(h.message)}${toggle}</span>
+         <span class="muted">${fmt(h.timestamp)}</span>
+       </span>${detail}
+     </div>`;
+  }).join('');
+}
+function toggleHist(i) {
+  const el = document.getElementById('hd' + i);
+  if (el) el.style.display = (el.style.display === 'none') ? 'block' : 'none';
+  return false;
 }
 function closeHist() { document.getElementById('histOverlay').classList.remove('open'); }
 
@@ -897,6 +963,7 @@ async function openSettings() {
   document.getElementById('s_resptime').value = s.default_response_time_ms || '';
   document.getElementById('s_sched').value =
     (s.default_schedule_mode === 'next_update') ? 'next_update' : 'frequency';
+  document.getElementById('s_warn').value = (s.warning_mode === 'down') ? 'down' : 'up';
   document.getElementById('s_safety').value =
     (s.default_safety_window_min == null ? '' : s.default_safety_window_min);
   document.getElementById('s_retry').value =
@@ -957,6 +1024,7 @@ async function saveSettings() {
     default_tests: selectedTests('s_tests_box'),
     default_response_time_ms: parseInt(document.getElementById('s_resptime').value) || 5000,
     default_schedule_mode: document.getElementById('s_sched').value || 'frequency',
+    warning_mode: document.getElementById('s_warn').value || 'up',
     default_safety_window_min: (() => {
       const v = parseInt(document.getElementById('s_safety').value);
       return (isNaN(v) || v < 0) ? 60 : v;
@@ -1329,6 +1397,29 @@ async function openTokens() {
   await loadTokens();
 }
 function closeTokens() { document.getElementById('tokensOverlay').classList.remove('open'); }
+
+// ---- Audit log (admin) ----
+async function openAudit() {
+  if (!isAdmin()) return;
+  const box = document.getElementById('audit_list');
+  box.innerHTML = '<span class="muted">Loading…</span>';
+  document.getElementById('auditOverlay').classList.add('open');
+  try {
+    const res = await fetch(API('/audit?limit=200'));
+    if (!res.ok) { box.innerHTML = '<span class="muted">Unable to load the audit log.</span>'; return; }
+    const data = await res.json();
+    if (!data.length) { box.innerHTML = '<span class="muted">No audit events recorded yet.</span>'; return; }
+    box.innerHTML = data.map(e => {
+      const who = e.alias ? (' · ' + esc(e.alias)) : '';
+      const det = e.detail ? (' <span class="muted">' + esc(e.detail) + '</span>') : '';
+      return `<div class="hist-row">
+         <span><span class="pill">${esc(e.event)}</span>${who}${det}</span>
+         <span class="muted">${fmt(e.timestamp)}</span>
+       </div>`;
+    }).join('');
+  } catch (e) { box.innerHTML = '<span class="muted">Unable to load the audit log.</span>'; }
+}
+function closeAudit() { document.getElementById('auditOverlay').classList.remove('open'); }
 
 async function loadTokens() {
   const list = document.getElementById('tok_list');

@@ -159,8 +159,9 @@ def test_cert_expiry_near_threshold_warns(m, monkeypatch):
                           FOUNDATIONAL + ["cert_expiry"])
     chk = _check(res, "cert_expiry")
     assert chk["status"] == "warn", chk
-    # A warning must not fail the overall monitor status.
-    assert res.status == "Valid", res.message
+    # A warning does not FAIL the monitor, but it is surfaced as the degraded
+    # "Warning" status (up, not an error) rather than a clean "Valid".
+    assert res.status == "Warning", res.message
     assert "expires in 9 day(s)" in chk["message"]
 
 
@@ -203,7 +204,8 @@ def test_issuer_expiry_near_threshold_warns(m, monkeypatch):
                           FOUNDATIONAL + ["issuer_expiry"])
     chk = _check(res, "issuer_expiry")
     assert chk["status"] == "warn", chk
-    assert res.status == "Valid", res.message
+    # Surfaced as the degraded "Warning" status (up, not an error).
+    assert res.status == "Warning", res.message
     assert "issuer certificate" in chk["message"]
     assert "warning window" in chk["message"]
 

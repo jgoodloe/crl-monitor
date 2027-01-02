@@ -6,6 +6,99 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with a `v` prefix (e.g. `v1.2.0`).
 
+## [Unreleased]
+
+## [v1.5.0] - 2027-01-02
+
+This release brings crl-monitor to feature/security parity with the sibling
+ocsp-monitor: a security-hardening batch, a complete audit trail, richer
+observability, and a degraded **Warning** status tier. All changes follow the
+established patterns (additive SQLite migrations, `CRL_*` env seeding with
+DB-over-env resolution, fail-closed defaults, strict CSP, no new runtime
+dependencies).
+
+### Added
+- **Complete audit trail + global audit view.** The `audit_events` table (and a
+  new admin-only `GET /api/audit` feed) now records the security-relevant
+  actions that previously went unrecorded: **auth** — `login_success` /
+  `login_failure` / `logout` for both local and OIDC logins (a failed login
+  records the attempted username, **never** the password); **API tokens** —
+  `token_created` / `token_revoked` (by id and name only, never the plaintext
+  token or its hash); **settings** — `settings_changed` (the changed **key
+  names only**, never a secret value such as the webhook URL); and **monitors**
+  — `updated` and `deleted`, complementing the existing create/enable/disable
+  events. A new optional non-secret `detail` column carries the subject / key
+  names / token id+name and is designed so a secret can never land in the trail.
+  The global feed is admin-gated, newest-first, with a bounded `limit` (capped
+  by `CRL_AUDIT_LIMIT_MAX`, default 1000) and optional `from`/`to` window. A
+  lightweight migration relaxes the legacy `monitor_id NOT NULL` constraint (so
+  system events use a NULL monitor_id) and adds `detail`. The dashboard gains an
+  admin-only **Audit** button; the per-monitor audit feed now includes `detail`.
+- **Degraded "Warning" status.** A check whose CRL was fetched and authenticated
+  but raised one or more advisory warnings (a certificate/issuer nearing expiry,
+  a weak signature algorithm) now yields an amber, degraded-but-up **Warning**
+  status instead of a clean `Valid`. A new `warning_mode` (`up` default, or
+  `down`) — a global default (`CRL_WARNING_MODE`, DB-over-env) with an optional
+  per-monitor override — controls whether a Warning counts against uptime %,
+  fires a down-alert, pushes Uptime Kuma "down", and zeroes `crl_monitor_up`.
+  With the `up` default, a Warning is treated exactly like `Valid` for uptime,
+  alerting, the Kuma push and the metric — only the label (and the surfaced
+  advisory) changes — so existing deployments are unaffected. Surfaced in the
+  dashboard (amber pill) and the add/edit-monitor and Settings forms.
+- **Uptime / SLA metric.** `/metrics` gains `crl_monitor_uptime_ratio` (0–1),
+  a maintenance-aware uptime ratio over a trailing window
+  (`CRL_METRICS_UPTIME_WINDOW_HOURS`, default 24h), reusing the uptime report
+  computation so Grafana/Alertmanager can alert on an SLA breach rather than
+  only instantaneous up/down. A monitor with no data in the window emits no
+  sample (absent, not a misleading `0`).
+- **Per-check breakdown in status History.** Each status-change event now stores
+  its per-test `PASS`/`FAIL`/`SKIP` breakdown (new `history.checks` column), so a
+  History row expands into the individual check results instead of only the
+  composed summary line. Rows recorded before this version simply have no
+  breakdown. Exposed via the history API's parsed `checks` array.
+- **Network diagnostics in History detail.** A status-change event now records
+  the check's network detail (the CRL host, the addresses DNS resolved to, and
+  the IP the egress policy pins); on an unreachable/transient failure each
+  resolved IP is additionally TCP-probed so the detail shows which addresses
+  answer a connection at all (host down vs. DNS pointing somewhere dead). New
+  `history.net` column, shown **only** in the authenticated History view — the
+  client-facing status message stays category-level so it can't be an SSRF
+  reconnaissance oracle.
+
+### Changed
+- **Status-history retention is now primarily by age.** Retention was a fixed
+  200-row-per-monitor cap, which for a frequently-checked monitor could be only
+  hours of data and made the 7/30-day uptime views look like they "lost"
+  history. Status history is now kept **90 days** (`CRL_HISTORY_RETENTION_DAYS`),
+  pruned on write; the per-monitor row ceiling remains as a safety net against
+  runaway growth but its default is raised (`HISTORY_LIMIT` 200 → 10000). Rows
+  carrying an operator comment **or an uptime exclusion** are never pruned by
+  either mechanism (the exclusion is now also protected, closing a latent gap
+  where an excluded-but-uncommented outage row could be trimmed).
+
+### Fixed
+- **gunicorn control-server error under the non-root runtime.** The image ran
+  gunicorn 27 as uid 10001 (via `setpriv`) but left `HOME=/root` (the base-image
+  default), so gunicorn 27's control server — and any library writing under
+  `$HOME` — failed with `[Errno 13] Permission denied: '/root/.gunicorn'` on
+  every boot (the app still served, but logged an error each start). The image
+  now provisions a writable `/home/appuser` and sets `ENV HOME` to it, which
+  `setpriv` passes through the privilege drop. The CI boot test now also fails
+  on any privilege-denied or `ERROR` line in the startup log.
+
+### Security
+- **Request-body cap** (CWE-770): a global `MAX_CONTENT_LENGTH`
+  (`CRL_MAX_CONTENT_LENGTH`, default 16 MiB; 0 disables) rejects an oversized
+  body with `413` before any handler reads it, complementing the existing
+  per-PEM and monitor-count limits.
+- **Bounded login-throttle map** (CWE-770): the per-`(ip, username)` failed-login
+  map is now pruned of expired entries once it grows past a cap, so a flood of
+  distinct keys can't grow it without bound (mirrors the request rate-limiter's
+  existing bound).
+- **Log/CRLF-injection guard** (CWE-117): a logging filter flattens CR/LF in
+  rendered log messages, so an operator-controlled value (a monitor alias or CRL
+  URL) can't forge extra log lines. Exception tracebacks are unaffected.
+
 ## [v1.4.3] - 2026-12-31
 
 ### Changed
