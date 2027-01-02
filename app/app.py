@@ -708,7 +708,7 @@ def _migrate(db):
             " FOREIGN KEY (monitor_id) REFERENCES monitors(id) ON DELETE CASCADE)"
         )
         db.execute(
-            "INSERT INTO audit_events__new (id, monitor_id, event, timestamp, detail) "
+            "INSERT INTO audit_events__new (id, monitor_id, event, timestamp, detail) "  # nosec B608 - sel_detail is a fixed literal ("detail"|"NULL"), never external input
             f"SELECT id, monitor_id, event, timestamp, {sel_detail} FROM audit_events"
         )
         db.execute("DROP TABLE audit_events")
@@ -4125,7 +4125,7 @@ def global_audit():
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     params.append(limit)
     rows = get_db().execute(
-        "SELECT a.event, a.timestamp, a.detail, a.monitor_id, m.cert_alias AS alias "
+        "SELECT a.event, a.timestamp, a.detail, a.monitor_id, m.cert_alias AS alias "  # nosec B608 - `where` is composed of fixed literal clauses; all values are bound via ?
         "FROM audit_events a LEFT JOIN monitors m ON m.id = a.monitor_id "
         f"{where} ORDER BY a.timestamp DESC, a.id DESC LIMIT ?",
         params,
