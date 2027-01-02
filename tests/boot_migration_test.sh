@@ -63,7 +63,14 @@ echo "$out2" | grep -q "migrating ownership" \
 # "[Errno 13] Permission denied: '/root/.gunicorn'" when HOME is left at the
 # base-image default /root, which uid 10001 cannot write after the setpriv drop.
 # A clean boot means ENV HOME points at a dir the app user owns.
-cid="$(docker run -d -v "$vol:/data" "$IMG")" || fail "could not start container with default command"
+#
+# CRL_ALLOW_OPEN_MODE=true is required only so the app's fail-closed auth guard
+# (which refuses to start when no OIDC / bootstrap-admin auth is configured) does
+# not abort the boot — without it gunicorn exits before it ever touches $HOME, so
+# the log would show auth-guard ERRORs that tell us nothing about the $HOME fix.
+# Open mode lets the app boot normally so the privilege/ERROR scan below is a
+# genuine check of the non-root runtime.
+cid="$(docker run -d -e CRL_ALLOW_OPEN_MODE=true -v "$vol:/data" "$IMG")" || fail "could not start container with default command"
 # Give the entrypoint + gunicorn time to boot and emit their startup log.
 sleep 8
 log="$(docker logs "$cid" 2>&1 || true)"
