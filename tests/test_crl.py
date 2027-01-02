@@ -468,7 +468,9 @@ def test_check_monitor_retry_on_failure_then_reset(m, monkeypatch):
                        "FROM monitors WHERE id=?", (rid,)).fetchone()
         assert r["consecutive_failures"] == 1
         gap = (m._parse_ts(r["next_run"]) - m._parse_ts(r["last_run"])).total_seconds() / 60
-        assert 6 <= gap <= 8  # the 7-min retry, not the 600-min frequency
+        # The 7-min retry (not the 600-min frequency), allowing for the ±15%
+        # retry jitter (CRL_RETRY_JITTER): 7 * 0.85 .. 7 * 1.15 = 5.95 .. 8.05.
+        assert 5.9 <= gap <= 8.1
 
         _stub_download(m, monkeypatch, _make_crl(ca_key, ca))
         row = db.execute("SELECT * FROM monitors WHERE id=?", (rid,)).fetchone()

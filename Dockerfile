@@ -65,10 +65,21 @@ COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 # (A container started with an explicit non-root user still works: the entrypoint
 # detects it, skips the migration it can't do, and verifies writability instead.)
 RUN groupadd --gid 10001 appuser \
-    && useradd --uid 10001 --gid 10001 --system --home-dir /data --shell /usr/sbin/nologin appuser \
+    && useradd --uid 10001 --gid 10001 --system --home-dir /home/appuser --shell /usr/sbin/nologin appuser \
+    && mkdir -p /home/appuser \
+    && chown 10001:10001 /home/appuser \
     && mkdir -p /data \
     && chown -R 10001:10001 /data \
     && chmod +x /usr/local/bin/docker-entrypoint.sh
+
+# gunicorn 27's control server — and any library that writes under $HOME (caches,
+# dotfiles) — needs a HOME the unprivileged appuser can write. Without this, HOME
+# stays /root (the base-image default), which uid 10001 cannot write after the
+# setpriv privilege drop, producing "[Errno 13] Permission denied: '/root/.gunicorn'"
+# on every boot. setpriv passes the environment through unchanged, so this HOME
+# survives the drop and reaches the running gunicorn process. A dedicated
+# /home/appuser (not /data) keeps app caches out of the persistent data volume.
+ENV HOME=/home/appuser
 VOLUME ["/data"]
 
 EXPOSE 8080

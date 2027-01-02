@@ -52,7 +52,7 @@ from passlib.context import CryptContext
 # and the release job checks it against the git tag, so a stale version string
 # can never ship. Keep it a plain double-quoted string literal on its own line
 # below (the release tooling reads it with a regex, taking the first match).
-__version__ = "1.4.3"
+__version__ = "1.5.0"
 
 # --------------------------------------------------------------------------- #
 # Configuration (all via environment variables)
@@ -69,8 +69,16 @@ SCHEDULER_INTERVAL = int(os.environ.get("SCHEDULER_INTERVAL", "30"))
 SCHEDULER_ERROR_BACKOFF_MIN = int(os.environ.get("SCHEDULER_ERROR_BACKOFF_MIN", "5"))
 # Per-request CRL HTTP timeout (seconds).
 CRL_TIMEOUT = int(os.environ.get("CRL_TIMEOUT", "30"))
-# Number of history rows retained per monitor.
-HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "200"))
+# Status-history retention. Primary retention is by AGE
+# (CRL_HISTORY_RETENTION_DAYS, default 90): a status-change row is pruned once
+# it is older than this, so the 7/30-day uptime views always have real data to
+# draw on. HISTORY_LIMIT is now a per-monitor row CEILING kept only as a
+# safety net against runaway growth (0 = unlimited); it is deliberately large so
+# it does not trim a frequently-flapping monitor's recent history the way the
+# old default of 200 did. Rows carrying an operator comment or an uptime
+# exclusion are NEVER pruned by either mechanism (reports reference them).
+HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "10000"))
+HISTORY_RETENTION_DAYS = int(os.environ.get("CRL_HISTORY_RETENTION_DAYS", "90"))
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 
 
@@ -131,6 +139,12 @@ MAX_MONITORS = int(os.environ.get("MAX_MONITORS", "100"))
 # Max CRL download size (bytes). CRLs can be large; cap the download so a
 # hostile/huge endpoint can't exhaust memory. Default 16 MiB.
 MAX_CRL_BYTES = int(os.environ.get("MAX_CRL_BYTES", str(16 * 1024 * 1024)))
+# Hard cap on request body size (bytes); Flask returns 413 above it (CWE-770).
+# Guards the JSON endpoints (notably /api/monitors/import) and PEM uploads from
+# an oversized body exhausting memory before per-field/per-row limits apply.
+# 0 = no cap. Default 16 MiB comfortably fits a full export of MAX_MONITORS
+# monitors with their certificate/issuer PEMs.
+MAX_CONTENT_LENGTH = int(os.environ.get("CRL_MAX_CONTENT_LENGTH", str(16 * 1024 * 1024)))
 # Token-bucket rate limits per client IP (requests per minute; 0 = unlimited).
 RATE_LIMIT_MUTATE = int(os.environ.get("RATE_LIMIT_MUTATE", "60"))
 RATE_LIMIT_CHECK = int(os.environ.get("RATE_LIMIT_CHECK", "20"))
@@ -164,6 +178,11 @@ ALLOW_OPEN_MODE = _env_bool("CRL_ALLOW_OPEN_MODE", False)
 # trusted collectors. In open mode every route is already anonymous, so this
 # flag has no additional effect there.
 METRICS_PUBLIC = _env_bool("CRL_METRICS_PUBLIC", False)
+# Trailing window (hours) over which the /metrics uptime-ratio gauge is
+# computed. Reuses the maintenance-aware uptime report math, so Grafana /
+# Alertmanager can alert on an SLA breach rather than only instantaneous
+# up/down. Default 24h; clamped to >= 1.
+METRICS_UPTIME_WINDOW_HOURS = max(1, int(os.environ.get("CRL_METRICS_UPTIME_WINDOW_HOURS", "24")))
 # Path of the metrics endpoint (after any URL_PREFIX is stripped by the
 # dispatcher), referenced by the auth gate below.
 _METRICS_PATH = "/metrics"
@@ -207,6 +226,30 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 log = logging.getLogger("crl-monitor")
+
+
+class _NoCRLFLogFilter(logging.Filter):
+    """Neutralize log/CRLF injection (CWE-117).
+
+    Some records interpolate operator-controlled strings (a monitor alias or a
+    CRL URL) with ``%s``; a value containing a newline/carriage return could
+    forge extra log lines. This flattens CR/LF in the *rendered message* to
+    their escaped forms. It runs before the formatter appends any traceback, so
+    multi-line exception tracebacks (from ``log.exception``) are unaffected.
+    """
+
+    def filter(self, record):
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return True
+        if "\r" in msg or "\n" in msg:
+            record.msg = msg.replace("\r", "\\r").replace("\n", "\\n")
+            record.args = ()
+        return True
+
+
+log.addFilter(_NoCRLFLogFilter())
 
 os.makedirs(DATA_DIR, exist_ok=True)
 
@@ -282,6 +325,22 @@ SCHEDULE_FREQUENCY = "frequency"
 SCHEDULE_NEXT_UPDATE = "next_update"
 SCHEDULE_MODES = (SCHEDULE_FREQUENCY, SCHEDULE_NEXT_UPDATE)
 DEFAULT_SCHEDULE_MODE = SCHEDULE_FREQUENCY
+# --- Degraded "Warning" status ---------------------------------------------- #
+# A check whose CRL was fetched and authenticated but raised one or more
+# advisory warnings (e.g. a certificate/issuer nearing expiry, a weak signature
+# algorithm) yields a monitor status of "Warning" instead of "Valid" — an
+# amber, degraded-but-up tier. `warning_mode` controls how a Warning is treated
+# by the notification/availability signals:
+#   "up"   (default) — the CRL answered (degraded): it counts as up for uptime,
+#                       does not fire a down alert, and pushes Uptime Kuma "up".
+#   "down"           — treat a Warning like a failure: it dents uptime %, fires
+#                       the down alert, and pushes Uptime Kuma "down".
+# It is a global default (seeded from CRL_WARNING_MODE; DB-over-env) with an
+# optional per-monitor override column, mirroring schedule_mode.
+WARNING_MODES = ("up", "down")
+DEFAULT_WARNING_MODE = (os.environ.get("CRL_WARNING_MODE", "up").strip().lower()
+                        if os.environ.get("CRL_WARNING_MODE", "up").strip().lower() in WARNING_MODES
+                        else "up")
 # Fallback safety window (minutes) added after nextUpdate when neither monitor
 # nor global sets one.
 DEFAULT_SAFETY_WINDOW_MIN = 60
@@ -360,6 +419,8 @@ CREATE TABLE IF NOT EXISTS monitors (
     response_time_ms INTEGER,
     -- NULL on both => inherit the global scheduling defaults.
     schedule_mode    TEXT,
+    -- Per-monitor degraded-Warning impact ("up"|"down"); NULL inherits global.
+    warning_mode     TEXT,
     safety_window_min INTEGER,
     -- Retry interval (minutes) applied after a failed check; NULL inherits the
     -- global default. consecutive_failures tracks the current failure streak
@@ -402,18 +463,33 @@ CREATE TABLE IF NOT EXISTS history (
     -- Operator flag (0/1): exclude this outage from uptime calculations.
     -- Persisted here so the choice is remembered across future reports.
     uptime_excluded INTEGER NOT NULL DEFAULT 0,
+    -- Per-check PASS/FAIL/SKIP breakdown (JSON) captured at this status change,
+    -- so a History row can expand into the individual test results. NULL on
+    -- rows recorded before this column existed.
+    checks       TEXT,
+    -- Network diagnostics (JSON) for this status change: the CRL host, the
+    -- addresses it resolved to, and (on an unreachable change) a per-IP TCP
+    -- probe. Shown ONLY in the authenticated History view — the client-facing
+    -- status message stays generic so it can't be an SSRF reconnaissance oracle.
+    net          TEXT,
     FOREIGN KEY (monitor_id) REFERENCES monitors(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_history_monitor
     ON history(monitor_id, timestamp DESC);
 
--- Audit log of enable/disable (and create) events, used both for the audit
--- trail and to exclude "disabled" periods from uptime reports.
+-- Audit log of security-relevant events. Per-monitor events (create / enable /
+-- disable / updated) carry a monitor_id and also drive the uptime report's
+-- "disabled" exclusion. System events (login/logout, token create/revoke,
+-- settings changes, monitor deletion) use a NULL monitor_id and record the
+-- subject / changed-key names / token id+name in the optional `detail` column.
+-- `detail` is NON-secret by construction: it never carries a password, a token
+-- plaintext/hash, or a secret setting's value.
 CREATE TABLE IF NOT EXISTS audit_events (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    monitor_id   INTEGER NOT NULL,
-    event        TEXT NOT NULL,          -- 'enabled' | 'disabled' | 'created'
+    monitor_id   INTEGER,                -- NULL for system (non-monitor) events
+    event        TEXT NOT NULL,          -- 'created'|'enabled'|'disabled'|'updated'|'deleted'|'login_success'|'login_failure'|'logout'|'token_created'|'token_revoked'|'settings_changed'
     timestamp    TEXT NOT NULL,
+    detail       TEXT,                   -- non-secret subject / key names / token id+name
     FOREIGN KEY (monitor_id) REFERENCES monitors(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_audit_monitor
@@ -508,6 +584,7 @@ DEFAULT_SETTINGS = {
     # window (minutes) added after a CRL's nextUpdate in next_update mode. Applied
     # to any monitor that doesn't set its own.
     "default_schedule_mode": DEFAULT_SCHEDULE_MODE,
+    "warning_mode": DEFAULT_WARNING_MODE,
     "default_safety_window_min": str(DEFAULT_SAFETY_WINDOW_MIN),
     # Failure-retry policy. default_retry_min is the base retry interval after a
     # failed check (per monitor override via retry_min); retry_backoff enables
@@ -568,6 +645,7 @@ def _migrate(db):
     have = {r["name"] for r in db.execute("PRAGMA table_info(monitors)").fetchall()}
     for col, ddl in (
         ("schedule_mode", "ALTER TABLE monitors ADD COLUMN schedule_mode TEXT"),
+        ("warning_mode", "ALTER TABLE monitors ADD COLUMN warning_mode TEXT"),
         ("safety_window_min", "ALTER TABLE monitors ADD COLUMN safety_window_min INTEGER"),
         ("last_crl_number", "ALTER TABLE monitors ADD COLUMN last_crl_number TEXT"),
         ("retry_min", "ALTER TABLE monitors ADD COLUMN retry_min INTEGER"),
@@ -597,6 +675,10 @@ def _migrate(db):
     if "uptime_excluded" not in hist_have:
         db.execute(
             "ALTER TABLE history ADD COLUMN uptime_excluded INTEGER NOT NULL DEFAULT 0")
+    if "checks" not in hist_have:
+        db.execute("ALTER TABLE history ADD COLUMN checks TEXT")
+    if "net" not in hist_have:
+        db.execute("ALTER TABLE history ADD COLUMN net TEXT")
 
     # RBAC: users gained a viewer/admin role. On a pre-existing DB every account
     # predates roles and had full access, so backfill them all to 'admin' to
@@ -606,6 +688,35 @@ def _migrate(db):
     if user_have and "role" not in user_have:
         db.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'viewer'")
         db.execute("UPDATE users SET role='admin'")
+
+    # audit_events gained a `detail` column and relaxed the legacy
+    # `monitor_id NOT NULL` constraint so system (non-monitor) events — auth,
+    # tokens, settings, monitor deletion — can be recorded with a NULL
+    # monitor_id. Relaxing NOT NULL needs a table rebuild in SQLite; rebuild
+    # only when the old constraint is still present (detected via table_info).
+    ai = {r["name"]: r for r in db.execute("PRAGMA table_info(audit_events)").fetchall()}
+    if ai and ai["monitor_id"]["notnull"]:
+        had_detail = "detail" in ai
+        sel_detail = "detail" if had_detail else "NULL"
+        db.execute(
+            "CREATE TABLE audit_events__new ("
+            " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " monitor_id INTEGER,"
+            " event TEXT NOT NULL,"
+            " timestamp TEXT NOT NULL,"
+            " detail TEXT,"
+            " FOREIGN KEY (monitor_id) REFERENCES monitors(id) ON DELETE CASCADE)"
+        )
+        db.execute(
+            "INSERT INTO audit_events__new (id, monitor_id, event, timestamp, detail) "
+            f"SELECT id, monitor_id, event, timestamp, {sel_detail} FROM audit_events"
+        )
+        db.execute("DROP TABLE audit_events")
+        db.execute("ALTER TABLE audit_events__new RENAME TO audit_events")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_audit_monitor "
+                   "ON audit_events(monitor_id, timestamp)")
+    elif ai and "detail" not in ai:
+        db.execute("ALTER TABLE audit_events ADD COLUMN detail TEXT")
 
 
 def init_db():
@@ -629,12 +740,28 @@ def get_setting(db, key, default="false"):
     return row["value"] if row else default
 
 
-def add_audit(db, monitor_id, event, ts=None):
-    """Record an enable/disable/create event for a monitor."""
+def add_audit(db, monitor_id, event, ts=None, detail=None):
+    """Record an audit event. `monitor_id` is NULL for system (non-monitor)
+    events. `detail` is an optional NON-secret string (subject, changed-key
+    names, token id+name) — never a password, token value, or secret setting."""
     db.execute(
-        "INSERT INTO audit_events (monitor_id, event, timestamp) VALUES (?, ?, ?)",
-        (monitor_id, event, ts or now_iso()),
+        "INSERT INTO audit_events (monitor_id, event, timestamp, detail) "
+        "VALUES (?, ?, ?, ?)",
+        (monitor_id, event, ts or now_iso(), detail),
     )
+
+
+def _audit_subject(u=None):
+    """Identify an audit subject as 'provider:subject' (e.g. 'local:admin' or
+    'oidc:<sub>'), never leaking a credential. Falls back to the current
+    request principal."""
+    u = u if u is not None else getattr(g, "principal", None)
+    if not u:
+        return "unknown"
+    try:
+        return f"{u['provider']}:{u['subject']}"
+    except Exception:
+        return "unknown"
 
 
 # --------------------------------------------------------------------------- #
@@ -714,6 +841,52 @@ def validate_outbound_url(url):
     # a hostile resolver can't swap in a blocked address between now and the
     # request (DNS rebinding).
     return hostname, validated[0]
+
+
+def _network_detail(crl_uri, probe=False, probe_timeout=2.0):
+    """Best-effort network diagnostics for a CRL URL, for the authenticated
+    History detail only (never the client-facing message — it's an SSRF recon
+    oracle). Returns a small dict {host, port, resolved:[...], used_ip, probe:
+    {ip: bool}} or None when nothing useful could be gathered. Pure diagnostics:
+    it resolves the host and, only when `probe` is set (an unreachable change),
+    opens a short TCP connect to each resolved IP to show which addresses answer
+    at all (host down vs. DNS pointing somewhere dead). Never raises."""
+    try:
+        parts = urlsplit((crl_uri or "").strip())
+        host = parts.hostname
+        if not host:
+            return None
+        try:
+            port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+        except ValueError:
+            port = 443 if parts.scheme.lower() == "https" else 80
+        resolved = []
+        try:
+            for info in socket.getaddrinfo(host, port or 0, proto=socket.IPPROTO_TCP):
+                addr = info[4][0].split("%")[0]
+                if addr not in resolved:
+                    resolved.append(addr)
+        except socket.gaierror:
+            resolved = []
+        detail = {"host": host, "port": port, "resolved": resolved}
+        # The IP the egress policy would pin (first validated address), if any.
+        try:
+            _h, used = validate_outbound_url(crl_uri)
+            detail["used_ip"] = used
+        except Exception:
+            detail["used_ip"] = None
+        if probe and resolved:
+            probes = {}
+            for addr in resolved[:8]:  # bound the work
+                try:
+                    with closing(socket.create_connection((addr, port), probe_timeout)):
+                        probes[addr] = True
+                except Exception:
+                    probes[addr] = False
+            detail["probe"] = probes
+        return detail
+    except Exception:
+        return None
 
 
 def validate_smtp_host(host, port=None):
@@ -1307,7 +1480,22 @@ def _derive_status(checks, revoked):
         return "Revoked"
     if failed:
         return "Error"
+    # No failing check, but one or more advisory warnings (e.g. certificate /
+    # issuer nearing expiry, weak signature algorithm): degraded-but-up.
+    if any(c["status"] == "warn" for c in checks):
+        return "Warning"
     return "Valid"
+
+
+def _status_is_ok(status, warning_mode):
+    """True when `status` should count as 'up/ok' for the Uptime Kuma push,
+    alert suppression and the crl_monitor_up metric. Valid is always ok; a
+    degraded Warning is ok unless warning_mode == 'down'."""
+    if status == "Valid":
+        return True
+    if status == "Warning":
+        return warning_mode != "down"
+    return False
 
 
 def _compose_message(checks, enabled):
@@ -1684,7 +1872,8 @@ def _kuma_push_once(url, pin_host, pin_ip, kuma_status, message, logging_enabled
     return "failed", retryable
 
 
-def push_to_uptime_kuma(url, status, message, logging_enabled=True, max_retries=None):
+def push_to_uptime_kuma(url, status, message, logging_enabled=True, max_retries=None,
+                        kuma_up=None):
     """Push a heartbeat to Uptime Kuma. Returns a short outcome token so callers
     can surface success/failure: None (no URL configured), 'ok' (200 {"ok":true}),
     'blocked' (egress policy), 'error' (network failure), or 'failed' (reached but
@@ -1708,7 +1897,10 @@ def push_to_uptime_kuma(url, status, message, logging_enabled=True, max_retries=
     except UnsafeURLError as e:
         log.warning("[UptimeKuma] push URL blocked by egress policy: %s", e)
         return "blocked"
-    kuma_status = "up" if status == "Valid" else "down"
+    # `kuma_up`, when given, is the caller's up/down decision (so a degraded
+    # Warning under warning_mode=up pushes "up"); otherwise fall back to Valid.
+    up = (status == "Valid") if kuma_up is None else bool(kuma_up)
+    kuma_status = "up" if up else "down"
     extra = KUMA_PUSH_RETRIES if max_retries is None else max(0, int(max_retries))
     attempts = 1 + extra
     waited = 0.0
@@ -1982,6 +2174,26 @@ def resolve_schedule_mode(db, row):
     return glob if glob in SCHEDULE_MODES else DEFAULT_SCHEDULE_MODE
 
 
+def resolve_warning_mode(db, row):
+    """How a degraded Warning is treated for this monitor: its own override if
+    set, else the global `warning_mode` setting, else the default. Unknown
+    values fall back to the default."""
+    own = (row["warning_mode"] if "warning_mode" in row.keys() else None)
+    if own in WARNING_MODES:
+        return own
+    glob = get_setting(db, "warning_mode", DEFAULT_WARNING_MODE)
+    return glob if glob in WARNING_MODES else DEFAULT_WARNING_MODE
+
+
+def resolve_warning_mode_for(db, rid):
+    """resolve_warning_mode by monitor id (used where only the id is handy)."""
+    row = db.execute("SELECT warning_mode FROM monitors WHERE id=?", (rid,)).fetchone()
+    return resolve_warning_mode(db, row) if row is not None else \
+        (get_setting(db, "warning_mode", DEFAULT_WARNING_MODE)
+         if get_setting(db, "warning_mode", DEFAULT_WARNING_MODE) in WARNING_MODES
+         else DEFAULT_WARNING_MODE)
+
+
 def resolve_safety_window_min(db, row):
     """The safety window (minutes, >= 0) added after nextUpdate: the monitor's
     own if set, else the global default."""
@@ -2218,13 +2430,17 @@ def _run_monitor_check(db, row):
                          else (row["last_crl_number"]
                                if "last_crl_number" in row.keys() else None))
 
+    # How this monitor treats a degraded Warning for the notification/availability
+    # signals below ("up" default, or "down").
+    warn_mode = resolve_warning_mode(db, row)
+    status_ok = _status_is_ok(effective_status, warn_mode)
     # Notification flap state machine. "Failing" mirrors the Uptime Kuma up/down
-    # mapping (anything other than Valid is down). During a maintenance window we
-    # HOLD the state unchanged and fire nothing, so a planned outage neither
-    # advances toward a "down" alert nor emits a spurious "recovered".
+    # mapping (a Warning is up unless warning_mode=down). During a maintenance
+    # window we HOLD the state unchanged and fire nothing, so a planned outage
+    # neither advances toward a "down" alert nor emits a spurious "recovered".
     prev_alert_failures = row["alert_failures"] if "alert_failures" in row.keys() else 0
     prev_alert_active = row["alert_active"] if "alert_active" in row.keys() else 0
-    is_failing = effective_status != "Valid"
+    is_failing = not status_ok
     if in_maint:
         new_alert_failures = int(prev_alert_failures or 0)
         new_alert_active = int(bool(prev_alert_active))
@@ -2256,23 +2472,44 @@ def _run_monitor_check(db, row):
     _record_crl_snapshot(db, rid, now, result)
 
     if prev_status != effective_status:
+        # Network diagnostics for the authenticated History detail. TCP-probe the
+        # resolved IPs only when this change is an unreachable/transient failure,
+        # to show host-down vs. DNS-pointing-somewhere-dead.
+        net_detail = _network_detail(row["crl_uri"],
+                                     probe=(effective_status == "Error" and fclass == "temporary"))
         db.execute(
-            "INSERT INTO history (monitor_id, status, message, timestamp) "
-            "VALUES (?, ?, ?, ?)",
-            (rid, effective_status, effective_message, now.isoformat()),
+            "INSERT INTO history (monitor_id, status, message, timestamp, checks, net) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (rid, effective_status, effective_message, now.isoformat(),
+             json.dumps(result.checks),
+             json.dumps(net_detail) if net_detail else None),
         )
-        # Trim history to HISTORY_LIMIT rows per monitor, but never drop a
-        # row that carries an operator comment (it's referenced by reports).
-        db.execute(
-            """DELETE FROM history
-                WHERE monitor_id=?
-                  AND (comment IS NULL OR comment='')
-                  AND id NOT IN (
-                      SELECT id FROM history WHERE monitor_id=?
-                      ORDER BY timestamp DESC LIMIT ?
-                  )""",
-            (rid, rid, HISTORY_LIMIT),
-        )
+        # Retention. A row carrying an operator comment or an uptime exclusion is
+        # NEVER pruned (reports reference it). Otherwise:
+        #   1) age-based (primary): drop rows older than HISTORY_RETENTION_DAYS;
+        #   2) row ceiling (backstop): keep only the newest HISTORY_LIMIT.
+        if HISTORY_RETENTION_DAYS > 0:
+            cutoff = (now - timedelta(days=HISTORY_RETENTION_DAYS)).isoformat()
+            db.execute(
+                """DELETE FROM history
+                    WHERE monitor_id=?
+                      AND (comment IS NULL OR comment='')
+                      AND uptime_excluded=0
+                      AND timestamp < ?""",
+                (rid, cutoff),
+            )
+        if HISTORY_LIMIT > 0:
+            db.execute(
+                """DELETE FROM history
+                    WHERE monitor_id=?
+                      AND (comment IS NULL OR comment='')
+                      AND uptime_excluded=0
+                      AND id NOT IN (
+                          SELECT id FROM history WHERE monitor_id=?
+                          ORDER BY timestamp DESC LIMIT ?
+                      )""",
+                (rid, rid, HISTORY_LIMIT),
+            )
         log.info("[Worker] '%s' status changed %s -> %s", alias, prev_status, effective_status)
 
     db.commit()
@@ -2295,7 +2532,8 @@ def _run_monitor_check(db, row):
                      alias)
     else:
         kuma_result = push_to_uptime_kuma(row["uptime_kuma_url"], effective_status,
-                                          _kuma_message(result), kuma_logging)
+                                          _kuma_message(result), kuma_logging,
+                                          kuma_up=status_ok)
     db.execute("UPDATE monitors SET last_kuma_push=? WHERE id=?", (kuma_result, rid))
     db.commit()
     result.kuma_push = kuma_result
@@ -2539,11 +2777,14 @@ def _status_segments(db, rid, win_start, win_end):
     return segs
 
 
-def _is_up(status, down_mode):
+def _is_up(status, down_mode, warn_mode="up"):
     if status is None:
         return None
     if status == "Valid":
         return True
+    if status == "Warning":
+        # Degraded-but-up: counts as up unless the operator set warning_mode=down.
+        return warn_mode != "down"
     if down_mode == "error_only":
         return status != "Error"   # Revoked / Unknown count as "up" (answered)
     return False                   # not_valid: anything other than Valid is down
@@ -2552,12 +2793,14 @@ def _is_up(status, down_mode):
 def compute_uptime(db, rid, win_start, win_end, down_mode="not_valid",
                    exclude_maintenance=True, disabled_mode="exclude"):
     """Time-weighted uptime over [win_start, win_end] for one monitor."""
+    # A degraded Warning counts as up unless this monitor's warning_mode=down.
+    warn_mode = resolve_warning_mode_for(db, rid)
     up, down, nodata, downtimes = [], [], [], []
     for s, e, row in _status_segments(db, rid, win_start, win_end):
         if row is None:
             nodata.append((s, e))
             continue
-        if _is_up(row["status"], down_mode):
+        if _is_up(row["status"], down_mode, warn_mode):
             up.append((s, e))
         else:
             down.append((s, e))
@@ -2627,6 +2870,9 @@ def compute_uptime(db, rid, win_start, win_end, down_mode="not_valid",
 # Flask app
 # --------------------------------------------------------------------------- #
 app = Flask(__name__)
+# Reject oversized request bodies up front (413) before any handler reads them.
+if MAX_CONTENT_LENGTH > 0:
+    app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
 # Trust X-Forwarded-* only for the configured number of proxy hops. Setting
 # TRUSTED_PROXY_HOPS=0 disables ProxyFix, which is the correct choice when the
 # app is exposed directly (otherwise clients can spoof X-Forwarded-* to forge
@@ -3048,6 +3294,10 @@ def _oidc_redirect_uri():
 _LOGIN_FAILURES = {}
 _LOGIN_MAX_FAILURES = 5
 _LOGIN_WINDOW = 300.0
+# Once the map grows past this many entries, drop keys whose window has fully
+# expired, so a flood of distinct (ip, username) keys can't grow it without
+# bound (CWE-770) — mirrors the request rate-limiter's bound above.
+_LOGIN_PRUNE_THRESHOLD = 4096
 
 
 def _login_rate_limited(key):
@@ -3055,11 +3305,23 @@ def _login_rate_limited(key):
     return count >= _LOGIN_MAX_FAILURES and (time.monotonic() - first) < _LOGIN_WINDOW
 
 
+def _prune_login_failures(now):
+    """Drop entries whose throttle window has elapsed (they're inert). Only run
+    when the map is large, so the common path stays O(1)."""
+    stale = [k for k, (_c, first) in _LOGIN_FAILURES.items()
+             if (now - first) >= _LOGIN_WINDOW]
+    for k in stale:
+        _LOGIN_FAILURES.pop(k, None)
+
+
 def _login_record_failure(key):
+    now = time.monotonic()
+    if len(_LOGIN_FAILURES) > _LOGIN_PRUNE_THRESHOLD:
+        _prune_login_failures(now)
     count, first = _LOGIN_FAILURES.get(key, (0, 0.0))
-    if (time.monotonic() - first) >= _LOGIN_WINDOW:
-        count, first = 0, time.monotonic()
-    _LOGIN_FAILURES[key] = (count + 1, first or time.monotonic())
+    if (now - first) >= _LOGIN_WINDOW:
+        count, first = 0, now
+    _LOGIN_FAILURES[key] = (count + 1, first or now)
 
 
 # Endpoints reachable without a session: the auth endpoints themselves and the
@@ -3186,9 +3448,13 @@ def auth_login():
     if row is None or not row["is_active"] or not verify_password(password, row["password_hash"]):
         _login_record_failure(key)
         log.info("[Auth] local login failed for %r", username)
+        # Record the attempted username, NEVER the password.
+        add_audit(db, None, "login_failure", detail="local:" + username)
+        db.commit()
         return jsonify({"message": "Invalid username or password."}), 401
     _LOGIN_FAILURES.pop(key, None)
     db.execute("UPDATE users SET last_login_at=? WHERE id=?", (now_iso(), row["id"]))
+    add_audit(db, None, "login_success", detail="local:" + username)
     db.commit()
     _login_user(row["id"])
     return jsonify(_user_public(row))
@@ -3196,6 +3462,13 @@ def auth_login():
 
 @app.route("/api/auth/logout", methods=["POST"])
 def auth_logout():
+    # Record the logout before the session is cleared, attributed to the
+    # session principal only (an API-token or anonymous principal is skipped).
+    principal = getattr(g, "principal", None)
+    if auth_active() and principal and getattr(g, "auth_method", None) == "session":
+        db = get_db()
+        add_audit(db, None, "logout", detail=_audit_subject(principal))
+        db.commit()
     session.clear()
     return ("", 204)
 
@@ -3230,12 +3503,18 @@ def oidc_callback():
     groups = [str(x) for x in groups]
     if OIDC_ALLOWED_GROUPS and not (set(groups) & set(OIDC_ALLOWED_GROUPS)):
         log.info("[Auth] OIDC login denied for sub=%s (no allowed group)", sub)
+        db = get_db()
+        add_audit(db, None, "login_failure", detail="oidc:" + str(sub))
+        db.commit()
         return redirect((URL_PREFIX or "") + "/?auth_error=1")
     # Map the IdP groups to an admin/viewer role (fail-closed; see _oidc_role_for).
+    db = get_db()
     user = get_or_create_oidc_user(
-        get_db(), str(sub), claims.get("email"), claims.get("name"),
+        db, str(sub), claims.get("email"), claims.get("name"),
         role=_oidc_role_for(groups),
     )
+    add_audit(db, None, "login_success", detail="oidc:" + str(sub))
+    db.commit()
     _login_user(user["id"])
     return redirect((URL_PREFIX or "") + "/")
 
@@ -3275,6 +3554,9 @@ def create_api_token():
         return jsonify({"message": "Token name too long (max 100)."}), 400
     db = get_db()
     tid, plaintext = _generate_api_token(db, name)
+    # Record by id and name only — never the plaintext token or its hash.
+    add_audit(db, None, "token_created", detail=f"id={tid} name={name}")
+    db.commit()
     row = db.execute("SELECT * FROM api_tokens WHERE id=?", (tid,)).fetchone()
     out = _api_token_public(row)
     # The one and only time the plaintext is returned; it is never stored.
@@ -3291,6 +3573,8 @@ def revoke_api_token(tid):
         return jsonify({"message": "Not found"}), 404
     if row["revoked_at"] is None:
         db.execute("UPDATE api_tokens SET revoked_at=? WHERE id=?", (now_iso(), tid))
+        # Record by id and name only — never the token value or its hash.
+        add_audit(db, None, "token_revoked", detail=f"id={tid} name={row['name']}")
         db.commit()
         row = db.execute("SELECT * FROM api_tokens WHERE id=?", (tid,)).fetchone()
     return jsonify(_api_token_public(row))
@@ -3349,6 +3633,9 @@ def monitor_to_dict(row, include_pem=True):
         # None on either means "inherit the global scheduling default".
         "schedule_mode": (row["schedule_mode"]
                           if "schedule_mode" in row.keys() else None),
+        # None means "inherit the global warning_mode".
+        "warning_mode": (row["warning_mode"]
+                         if "warning_mode" in row.keys() else None),
         "safety_window_min": (row["safety_window_min"]
                               if "safety_window_min" in row.keys() else None),
         # None means "inherit the global retry interval".
@@ -3424,8 +3711,12 @@ def _render_metrics(db):
     now = datetime.now(timezone.utc)
     monitors = db.execute(
         "SELECT id, cert_alias, status, last_run, next_update, response_ms, "
-        "consecutive_failures FROM monitors ORDER BY id"
+        "consecutive_failures, warning_mode FROM monitors ORDER BY id"
     ).fetchall()
+    # Global warning_mode default, resolved once; a monitor's own override wins.
+    glob_warn = get_setting(db, "warning_mode", DEFAULT_WARNING_MODE)
+    if glob_warn not in WARNING_MODES:
+        glob_warn = DEFAULT_WARNING_MODE
     # Revoked count from each monitor's most recent snapshot (newest row has the
     # highest id). One grouped query rather than one per monitor.
     revoked = {}
@@ -3435,11 +3726,24 @@ def _render_metrics(db):
     ).fetchall():
         revoked[r["monitor_id"]] = r["revoked_count"]
 
-    up, age, resp_ms, revoked_series, next_update, failures = ([] for _ in range(6))
+    # Trailing-window uptime ratio (0..1), maintenance-aware, reusing the report
+    # computation. A monitor with no data in the window emits no sample (absent,
+    # not a misleading 0).
+    win_end = now
+    win_start = now - timedelta(hours=METRICS_UPTIME_WINDOW_HOURS)
+
+    up, age, resp_ms, revoked_series, next_update, failures, uptime = ([] for _ in range(7))
     for mon in monitors:
         labels = 'id="%s",alias="%s"' % (mon["id"], _metric_escape(mon["cert_alias"]))
-        up.append((labels, 1 if mon["status"] == "Valid" else 0))
+        wm = mon["warning_mode"] if mon["warning_mode"] in WARNING_MODES else glob_warn
+        up.append((labels, 1 if _status_is_ok(mon["status"], wm) else 0))
         failures.append((labels, int(mon["consecutive_failures"] or 0)))
+        try:
+            rep = compute_uptime(db, mon["id"], win_start, win_end)
+            if rep.get("uptime_pct") is not None:
+                uptime.append((labels, round(rep["uptime_pct"] / 100.0, 6)))
+        except Exception:
+            pass
         if mon["response_ms"] is not None:
             resp_ms.append((labels, int(mon["response_ms"])))
         rc = revoked.get(mon["id"])
@@ -3473,6 +3777,10 @@ def _render_metrics(db):
          next_update),
         ("crl_monitor_consecutive_failures",
          "Current consecutive-failure streak for the monitor.", failures),
+        ("crl_monitor_uptime_ratio",
+         "Maintenance-aware uptime ratio (0..1) over the trailing %dh window; "
+         "absent for a monitor with no data in the window." % METRICS_UPTIME_WINDOW_HOURS,
+         uptime),
     ]
 
     lines = []
@@ -3569,6 +3877,14 @@ def _schedule_mode_or_none(value):
     return value if value in SCHEDULE_MODES else None
 
 
+def _warning_mode_or_none(value):
+    """Normalize an incoming warning_mode; blank/None/unknown -> None (inherit)."""
+    if value is None or value == "":
+        return None
+    v = str(value).strip().lower()
+    return v if v in WARNING_MODES else None
+
+
 def _safety_window_or_none(value):
     """Parse an optional safety window (minutes, clamped >= 0); blank -> None."""
     n = _int_or_none(value)
@@ -3615,9 +3931,9 @@ def _insert_monitor(db, data):
         """INSERT INTO monitors
            (cert_alias, cert_pem, issuer_pem, crl_uri, frequency_min,
             enabled, uptime_kuma_url, tests, response_time_ms,
-            schedule_mode, safety_window_min, retry_min, next_run, status,
+            schedule_mode, warning_mode, safety_window_min, retry_min, next_run, status,
             last_message, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             data["cert_alias"].strip(),
             data["cert_pem"].strip(),
@@ -3629,6 +3945,7 @@ def _insert_monitor(db, data):
             _tests_to_db(data.get("tests")),
             _int_or_none(data.get("response_time_ms")),
             _schedule_mode_or_none(data.get("schedule_mode")),
+            _warning_mode_or_none(data.get("warning_mode")),
             _safety_window_or_none(data.get("safety_window_min")),
             _retry_min_or_none(data.get("retry_min")),
             now,  # schedule an immediate first run
@@ -3687,6 +4004,9 @@ def _apply_monitor_update(db, row, data):
                              if "response_time_ms" in data else row["response_time_ms"]),
         "schedule_mode": (_schedule_mode_or_none(data["schedule_mode"])
                           if "schedule_mode" in data else row["schedule_mode"]),
+        "warning_mode": (_warning_mode_or_none(data["warning_mode"])
+                         if "warning_mode" in data
+                         else (row["warning_mode"] if "warning_mode" in row.keys() else None)),
         "safety_window_min": (_safety_window_or_none(data["safety_window_min"])
                               if "safety_window_min" in data else row["safety_window_min"]),
         "retry_min": (_retry_min_or_none(data["retry_min"])
@@ -3700,14 +4020,14 @@ def _apply_monitor_update(db, row, data):
     db.execute(
         """UPDATE monitors SET cert_alias=?, cert_pem=?, issuer_pem=?, crl_uri=?,
                frequency_min=?, enabled=?, uptime_kuma_url=?, tests=?,
-               response_time_ms=?, schedule_mode=?, safety_window_min=?,
+               response_time_ms=?, schedule_mode=?, warning_mode=?, safety_window_min=?,
                retry_min=?, next_run=?, updated_at=?
            WHERE id=?""",
         (
             fields["cert_alias"], fields["cert_pem"], fields["issuer_pem"],
             fields["crl_uri"], fields["frequency_min"], fields["enabled"],
             fields["uptime_kuma_url"], fields["tests"], fields["response_time_ms"],
-            fields["schedule_mode"], fields["safety_window_min"],
+            fields["schedule_mode"], fields["warning_mode"], fields["safety_window_min"],
             fields["retry_min"], next_run, now_iso(), rid,
         ),
     )
@@ -3728,6 +4048,10 @@ def update_monitor(rid):
     if not row:
         return jsonify({"message": "Not found"}), 404
     row = _apply_monitor_update(db, row, data)
+    # Record which fields were edited (key names only — no values, since a
+    # monitor carries the secret Uptime Kuma push URL).
+    changed = sorted(k for k in data.keys() if k != "uptime_kuma_url")
+    add_audit(db, rid, "updated", detail=("fields=" + ",".join(changed)) if changed else None)
     db.commit()
     return jsonify(monitor_to_dict(row))
 
@@ -3766,9 +4090,45 @@ def disable_monitor(rid):
 def monitor_audit(rid):
     db = get_db()
     rows = db.execute(
-        "SELECT event, timestamp FROM audit_events WHERE monitor_id=? "
+        "SELECT event, timestamp, detail FROM audit_events WHERE monitor_id=? "
         "ORDER BY timestamp DESC LIMIT 200",
         (rid,),
+    ).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+
+# Hard upper bound on the global audit page size (a bounded `limit` query
+# parameter defaults to 200; callers can't exceed this).
+AUDIT_LIMIT_MAX = int(os.environ.get("CRL_AUDIT_LIMIT_MAX", "1000"))
+
+
+@app.route("/api/audit", methods=["GET"])
+def global_audit():
+    """Admin-only global audit feed across all monitors and system events,
+    newest first. Supports a bounded `limit` (default 200, capped at
+    AUDIT_LIMIT_MAX) and optional `from`/`to` ISO-8601 window params. The
+    monitor alias is joined in when the event carries a monitor_id; system
+    events (NULL monitor_id) report a null alias and rely on `detail`."""
+    guard = _admin_guard()
+    if guard:
+        return guard
+    limit = _clamp_limit(request.args.get("limit"), 200, AUDIT_LIMIT_MAX)
+    clauses, params = [], []
+    frm = _parse_ts(request.args.get("from"))
+    to = _parse_ts(request.args.get("to"))
+    if frm is not None:
+        clauses.append("a.timestamp >= ?")
+        params.append(frm.isoformat())
+    if to is not None:
+        clauses.append("a.timestamp <= ?")
+        params.append(to.isoformat())
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(limit)
+    rows = get_db().execute(
+        "SELECT a.event, a.timestamp, a.detail, a.monitor_id, m.cert_alias AS alias "
+        "FROM audit_events a LEFT JOIN monitors m ON m.id = a.monitor_id "
+        f"{where} ORDER BY a.timestamp DESC, a.id DESC LIMIT ?",
+        params,
     ).fetchall()
     return jsonify([dict(r) for r in rows])
 
@@ -3776,10 +4136,15 @@ def monitor_audit(rid):
 @app.route("/api/monitors/<int:rid>", methods=["DELETE"])
 def delete_monitor(rid):
     db = get_db()
-    cur = db.execute("DELETE FROM monitors WHERE id=?", (rid,))
-    db.commit()
-    if cur.rowcount == 0:
+    row = db.execute("SELECT cert_alias FROM monitors WHERE id=?", (rid,)).fetchone()
+    if row is None:
         return jsonify({"message": "Not found"}), 404
+    db.execute("DELETE FROM monitors WHERE id=?", (rid,))
+    # Record with a NULL monitor_id so the event survives the ON DELETE CASCADE
+    # that removes the monitor's own (monitor_id-keyed) audit rows; the monitor
+    # identity is preserved in `detail`.
+    add_audit(db, None, "deleted", detail=f"monitor_id={rid} alias={row['cert_alias']}")
+    db.commit()
     return ("", 204)
 
 
@@ -3808,6 +4173,7 @@ def _monitor_export_dict(row):
         "tests": parse_tests(row["tests"] if "tests" in keys else None),
         "response_time_ms": row["response_time_ms"] if "response_time_ms" in keys else None,
         "schedule_mode": row["schedule_mode"] if "schedule_mode" in keys else None,
+        "warning_mode": row["warning_mode"] if "warning_mode" in keys else None,
         "safety_window_min": row["safety_window_min"] if "safety_window_min" in keys else None,
         "retry_min": row["retry_min"] if "retry_min" in keys else None,
         "uptime_kuma_url_set": bool((row["uptime_kuma_url"] or "").strip()),
@@ -3931,11 +4297,24 @@ def monitor_history(rid):
     db = get_db()
     limit = _clamp_limit(request.args.get("limit"), 50, HISTORY_LIMIT)
     rows = db.execute(
-        "SELECT id, status, message, timestamp, comment FROM history "
+        "SELECT id, status, message, timestamp, comment, checks, net FROM history "
         "WHERE monitor_id=? ORDER BY timestamp DESC LIMIT ?",
         (rid, limit),
     ).fetchall()
-    return jsonify([dict(r) for r in rows])
+    out = []
+    for r in rows:
+        d = dict(r)
+        # Expand the per-check breakdown; rows recorded before this column
+        # existed simply have no `checks` array.
+        d["checks"] = _load_checks(d.pop("checks", None))
+        # Network diagnostics (auth-gated view only, like the rest of this API).
+        raw_net = d.pop("net", None)
+        try:
+            d["net"] = json.loads(raw_net) if raw_net else None
+        except (ValueError, TypeError):
+            d["net"] = None
+        out.append(d)
+    return jsonify(out)
 
 
 @app.route("/api/monitors/<int:rid>/crl-data", methods=["GET"])
@@ -4163,6 +4542,7 @@ def get_settings():
 def put_settings():
     data = request.get_json(silent=True) or {}
     db = get_db()
+    written = []
     # Only known settings keys may be written (no arbitrary key injection).
     for k, v in data.items():
         if k not in DEFAULT_SETTINGS:
@@ -4176,6 +4556,8 @@ def put_settings():
             sv = str(n if (n and n > 0) else MAX_CRL_BYTES)
         elif k == "default_schedule_mode":
             sv = v if v in SCHEDULE_MODES else DEFAULT_SCHEDULE_MODE
+        elif k == "warning_mode":
+            sv = v if v in WARNING_MODES else DEFAULT_WARNING_MODE
         elif k == "default_safety_window_min":
             n = _int_or_none(v)
             sv = str(max(0, n) if n is not None else DEFAULT_SAFETY_WINDOW_MIN)
@@ -4219,6 +4601,11 @@ def put_settings():
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (k, sv),
         )
+        written.append(k)
+    if written:
+        # Record the changed KEY NAMES only — never a value (notify_webhook_url
+        # is secret-bearing, so its value must never land in the audit trail).
+        add_audit(db, None, "settings_changed", detail=",".join(sorted(written)))
     db.commit()
     return get_settings()
 
